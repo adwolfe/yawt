@@ -609,6 +609,21 @@ void AppController::setLoadedRunContext(const QString& videoPath,
     m_manager->setLoadedRunContext(videoPath, runDirectory, keyFrameNum);
 }
 
+QString AppController::currentRunDirectory() const
+{
+    return m_manager ? m_manager->currentRunDirectory() : QString();
+}
+
+QString AppController::currentVideoPath() const
+{
+    return m_manager ? m_manager->currentVideoPath() : QString();
+}
+
+int AppController::currentKeyFrame() const
+{
+    return m_manager ? m_manager->currentKeyFrame() : -1;
+}
+
 void AppController::rerunCenterline(const Centerline::CenterlineSnakeParams& params)
 {
     if (!m_manager) {

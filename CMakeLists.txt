@@ -77,6 +77,7 @@ set(SOURCES
     src/gui/widgets/mergeviewer.cpp
     src/gui/widgets/miniloader.cpp
     src/gui/widgets/wormtimeline.cpp
+    src/gui/widgets/facingtimeline.cpp
     src/gui/widgets/videofiletreeview.cpp
     src/gui/widgets/framecache.cpp
     src/gui/widgets/frameloader.cpp
@@ -100,6 +101,7 @@ set(SOURCES
     src/core/centerlinegeometry.cpp
     src/core/centerlineroutes.cpp
     src/core/centerlinetrack.cpp
+    src/core/wormfacing.cpp
     src/core/appcontroller.cpp
 
     # Core processing
@@ -111,6 +113,7 @@ set(SOURCES
     src/data/trackingcommon.cpp
     src/data/videometadatastore.cpp
     src/data/referenceannotations.cpp
+    src/data/annotationcorrectionlog.cpp
 
     # Debug
     src/debug/debugdatastore.cpp
@@ -153,6 +156,7 @@ set(HEADERS
     src/gui/widgets/framecropslider.h
     src/gui/widgets/stopframespinbox.h
     src/gui/widgets/wormtimeline.h
+    src/gui/widgets/facingtimeline.h
     src/gui/widgets/videofiletreeview.h
     src/gui/widgets/framecache.h
     src/gui/widgets/frameloader.h
@@ -179,6 +183,7 @@ set(HEADERS
     src/core/centerlinegeometry.h
     src/core/centerlineroutes.h
     src/core/centerlinetrack.h
+    src/core/wormfacing.h
     src/core/appcontroller.h
 
     # Core processing
@@ -191,6 +196,7 @@ set(HEADERS
     src/data/analysistypes.h
     src/data/videometadatastore.h
     src/data/referenceannotations.h
+    src/data/annotationcorrectionlog.h
 
     # Debug
     src/debug/debugrecords.h

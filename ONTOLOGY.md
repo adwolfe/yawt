@@ -102,7 +102,7 @@ graph TD
 | **Tip-feature baseline** | Per-worm running statistics of tip curvature, tip width, and body length. | `Centerline::TipFeatureBaseline` |
 | **Motion-based head/tail refinement** | The post-sweep pass that flips head/tail where motion contradicts the recorded head. | `refineHeadTailByMotion`, `headTailMotionSwapEvent` |
 | **Tracking direction** | Forward or backward in time from the keyframe. Encoded in the sign of the tracker id. | `WormTracker::TrackingDirection` |
-| **Facing** | Whether a worm's motion agrees with its recorded head. | `WormFacing` / `FacingTimeline` (module not on this branch; rename when the timeline work lands) |
+| **Facing** | Whether a worm's motion agrees with its recorded head. | `WormFacing`, `FacingTimeline` |
 | **Scale** | Micrometres per pixel. The only scale representation in code. | `umPerPixel` |
 | **Analysis group** | A user grouping of runs for plotting. | `AnalysisGroup`, `analysis_state.json` |
 | **Worm entry** | One worm's data as the plots see it. | `AnalysisWormEntry`, `AnalysisGroupData` |
@@ -153,6 +153,7 @@ All reading and writing of `worms.json` and `roi_points.json` goes through
 | File | Location | Content |
 |---|---|---|
 | `worms.json` | run | header, metrics, worm items, tracks with per-point `blob` and `centerline`, `mergeGroupsByFrame`, `tipBaselines`, `mergeState` (compressed) |
+| `annotation_corrections.json` | run | ordered log of manual annotation corrections (e.g., head/tail swaps with bounds and exact affected frames for undo) |
 | `roi_points.json` | run | header + Region / Start / End / Center items |
 | `worm_summary.json` | run | per-worm scalar summary (snake_case keys) |
 | `thresholding.json`, `input_blobs.json` | run | the run's threshold settings and initial worms |
@@ -190,5 +191,3 @@ Deliberately left, with the reason.
 - **`TableItems`** is the namespace of `AnnotationItem` and `ItemType`; a rename to
   `Annotations` is cosmetic.
 - **`lcModelsBlobTable`** logging category still names the old model.
-- **`WormDirection` / `WormDirectionTimeline`** exist only in the worm-direction-timeline
-  worktree and should become `WormFacing` / `FacingTimeline` when merged.

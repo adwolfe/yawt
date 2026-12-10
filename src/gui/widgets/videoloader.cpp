@@ -692,6 +692,10 @@ void VideoLoader::setVisibleTrackIDs(const QSet<int>& visibleTrackIDs) {
 void VideoLoader::clearDisplayedTracks() {
     m_allTracksToDisplay.clear();
     m_visibleTrackIDs.clear();
+    m_hasPendingHeadTailSwapPreview = false;
+    m_pendingSwapWormId = -1;
+    m_pendingSwapStartFrame = -1;
+    m_pendingSwapEndFrame = -1;
     m_centerlineMidpointCache.clear();
     m_centerlineMidpointsDirty = true;
     m_trackPaths.clear();
@@ -703,6 +707,27 @@ void VideoLoader::clearDisplayedTracks() {
         update();
     }
     YAWT_DEBUG(lcGuiVideoLoader) << "VideoLoader: All displayed tracks (data) cleared.";
+}
+
+void VideoLoader::setPendingHeadTailSwapPreview(int wormId, int startFrame, int endFrame, bool active) {
+    const bool normalizedActive = active && wormId >= 0 && startFrame <= endFrame;
+    const int nextWormId = normalizedActive ? wormId : -1;
+    const int nextStart = normalizedActive ? startFrame : -1;
+    const int nextEnd = normalizedActive ? endFrame : -1;
+    if (m_hasPendingHeadTailSwapPreview == normalizedActive &&
+        m_pendingSwapWormId == nextWormId &&
+        m_pendingSwapStartFrame == nextStart &&
+        m_pendingSwapEndFrame == nextEnd) {
+        return;
+    }
+    m_hasPendingHeadTailSwapPreview = normalizedActive;
+    m_pendingSwapWormId = nextWormId;
+    m_pendingSwapStartFrame = nextStart;
+    m_pendingSwapEndFrame = nextEnd;
+    if (m_activeViewModes.testFlag(ViewModeOption::Centerlines) ||
+        m_activeViewModes.testFlag(ViewModeOption::TipCandidates)) {
+        update();
+    }
 }
 
 void VideoLoader::setTrackDisplayMode(TrackDisplayMode mode) {
@@ -1179,18 +1204,29 @@ void VideoLoader::paintEvent(QPaintEvent* event) {
             // blob centroid (which can be inside the hole of a coiled worm).
             const qreal endpointRadius = CENTERLINE_LINE_WIDTH * 1.4;
             const qreal centroidRadius = CENTERLINE_LINE_WIDTH * 1.1;
-            const QPointF nosePoint = centerlinePolyline.first();
-            const QPointF tailPoint = centerlinePolyline.last();
+            const bool previewSwapped =
+                m_hasPendingHeadTailSwapPreview &&
+                wormId == m_pendingSwapWormId &&
+                currentFrameIdx >= m_pendingSwapStartFrame &&
+                currentFrameIdx <= m_pendingSwapEndFrame;
+            const QPointF nosePoint = previewSwapped ? centerlinePolyline.last() : centerlinePolyline.first();
+            const QPointF tailPoint = previewSwapped ? centerlinePolyline.first() : centerlinePolyline.last();
             const QPointF midPoint  = centerlinePolyline.at(centerlinePolyline.size() / 2);
 
             QPen dotPen(Qt::black, 1.0);
             dotPen.setCosmetic(true);
-            painter.setPen(dotPen);
 
+            QPen previewDotPen(QColor(0xF9, 0x73, 0x16), 2.8);  // bold orange highlight for pending swap
+            previewDotPen.setCosmetic(true);
+
+            const qreal tipDrawRadius = previewSwapped ? endpointRadius * 1.15 : endpointRadius;
+            painter.setPen(previewSwapped ? previewDotPen : dotPen);
             painter.setBrush(QColor(0x70, 0xE6, 0x9D));  // head
-            painter.drawEllipse(nosePoint, endpointRadius, endpointRadius);
+            painter.drawEllipse(nosePoint, tipDrawRadius, tipDrawRadius);
             painter.setBrush(QColor(0xD0, 0xB8, 0xE0));  // tail
-            painter.drawEllipse(tailPoint, endpointRadius, endpointRadius);
+            painter.drawEllipse(tailPoint, tipDrawRadius, tipDrawRadius);
+
+            painter.setPen(dotPen);
             painter.setBrush(QColor(255, 255, 0));   // yellow = centerline-centroid
             painter.drawEllipse(midPoint, centroidRadius, centroidRadius);
 
@@ -1283,8 +1319,30 @@ void VideoLoader::paintEvent(QPaintEvent* event) {
                 painter.setBrush(Qt::NoBrush);
                 painter.drawEllipse(pt, ringRadius, ringRadius);
             };
-            drawRoleRing(blob.centerline.headTipIdx, QColor(0x70, 0xE6, 0x9D));  // head
-            drawRoleRing(blob.centerline.tailTipIdx, QColor(0xD0, 0xB8, 0xE0));  // tail
+            const bool previewSwapped =
+                m_hasPendingHeadTailSwapPreview &&
+                wormId == m_pendingSwapWormId &&
+                currentFrameIdx >= m_pendingSwapStartFrame &&
+                currentFrameIdx <= m_pendingSwapEndFrame;
+            const int displayHeadIdx = previewSwapped ? blob.centerline.tailTipIdx : blob.centerline.headTipIdx;
+            const int displayTailIdx = previewSwapped ? blob.centerline.headTipIdx : blob.centerline.tailTipIdx;
+            drawRoleRing(displayHeadIdx, QColor(0x70, 0xE6, 0x9D));  // head
+            drawRoleRing(displayTailIdx, QColor(0xD0, 0xB8, 0xE0));  // tail
+            if (previewSwapped) {
+                auto drawPendingHighlight = [&](int idx) {
+                    if (idx < 0 || idx >= static_cast<int>(blob.centerline.tipCandidates.size())) return;
+                    const cv::Point2f& cv = blob.centerline.tipCandidates[idx].point;
+                    const QPointF pt = mapPointFromVideo(QPointF(cv.x, cv.y));
+                    if (pt.x() < 0) return;
+                    QPen hiPen(QColor(0xF9, 0x73, 0x16), 2.8);
+                    hiPen.setCosmetic(true);
+                    painter.setPen(hiPen);
+                    painter.setBrush(Qt::NoBrush);
+                    painter.drawEllipse(pt, ringRadius + 2.5, ringRadius + 2.5);
+                };
+                drawPendingHighlight(displayHeadIdx);
+                drawPendingHighlight(displayTailIdx);
+            }
         }
     }
 
