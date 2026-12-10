@@ -216,6 +216,7 @@ public slots:
     void setVisibleTrackIDs(const QSet<int>& visibleTrackIDs);
 
     void clearDisplayedTracks(); // Clears m_allTracksToDisplay and m_visibleTrackIDs
+    void setPendingHeadTailSwapPreview(int wormId, int startFrame, int endFrame, bool active);
     void setTrackDisplayMode(TrackDisplayMode mode);
     void setCropShape(CropShape shape);
 
@@ -399,6 +400,12 @@ private:
     QSize m_trackOverlayPixelSize;
     qreal m_trackOverlayDevicePixelRatio = 0;
     QMap<int, QColor> m_trackOverlayColors; // Only currently visible tracks.
+
+    // --- Pending Head/Tail Swap Preview (visual only until confirmed) ---
+    bool m_hasPendingHeadTailSwapPreview = false;
+    int  m_pendingSwapWormId = -1;
+    int  m_pendingSwapStartFrame = -1;
+    int  m_pendingSwapEndFrame = -1;
 
     // --- Zoom & Pan Members ---
     double m_zoomFactor;

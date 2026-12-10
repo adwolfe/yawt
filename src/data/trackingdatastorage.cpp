@@ -282,6 +282,7 @@ void TrackingDataStorage::clearAllData() {
     m_mergeHistory.clear();
     m_detectedBlobsByFrame.clear();
     m_tipBaselines.clear();
+    m_correctionLog.clear();
     m_frameIndex.clear();
     m_idToIndexMap.clear();
     m_nextId = 1;
@@ -578,6 +579,64 @@ QMap<int, Centerline::TipFeatureBaseline> TrackingDataStorage::getAllTipBaseline
 
 void TrackingDataStorage::clearAllTipBaselines() {
     m_tipBaselines.clear();
+}
+
+QList<int> TrackingDataStorage::reverseHeadTailRange(int wormId, int startFrame, int endFrame) {
+    if (startFrame > endFrame) {
+        std::swap(startFrame, endFrame);
+    }
+
+    QSet<int> swappedSet;
+
+    for (auto frameIt = m_detectedBlobsByFrame.lowerBound(startFrame);
+         frameIt != m_detectedBlobsByFrame.end() && frameIt.key() <= endFrame;
+         ++frameIt) {
+        auto blobIt = frameIt.value().find(wormId);
+        if (blobIt == frameIt.value().end()) continue;
+
+        Tracking::BlobCenterline& cl = blobIt.value().centerline;
+        const bool hasOrientable = cl.points.size() >= 2 || cl.headTipIdx >= 0 || cl.tailTipIdx >= 0;
+        if (!hasOrientable) continue;
+
+        std::reverse(cl.points.begin(), cl.points.end());
+        std::swap(cl.headTipIdx, cl.tailTipIdx);
+        swappedSet.insert(frameIt.key());
+    }
+
+    auto trackIt = m_tracks.find(wormId);
+    if (trackIt != m_tracks.end()) {
+        for (Tracking::TrackPoint& point : trackIt->second) {
+            if (point.frameNumber < startFrame || point.frameNumber > endFrame) continue;
+            if (swappedSet.contains(point.frameNumber)) {
+                if (const Tracking::DetectedBlob* blob = findDetectedBlob(point.frameNumber, wormId)) {
+                    applyBlobDerivedFields(point, *blob);
+                }
+            } else if (point.hasTips) {
+                std::swap(point.headTip, point.tailTip);
+                swappedSet.insert(point.frameNumber);
+            }
+        }
+    }
+
+    QList<int> affectedFrames = swappedSet.values();
+    std::sort(affectedFrames.begin(), affectedFrames.end());
+    if (!affectedFrames.isEmpty()) {
+        emit allDataChanged();
+    }
+    return affectedFrames;
+}
+
+const AnnotationCorrections::Log& TrackingDataStorage::annotationCorrectionLog() const {
+    return m_correctionLog;
+}
+
+void TrackingDataStorage::setAnnotationCorrectionLog(AnnotationCorrections::Log log) {
+    m_correctionLog = std::move(log);
+}
+
+AnnotationCorrections::Entry TrackingDataStorage::recordAnnotationCorrection(
+    AnnotationCorrections::Entry entry) {
+    return m_correctionLog.append(std::move(entry));
 }
 
 

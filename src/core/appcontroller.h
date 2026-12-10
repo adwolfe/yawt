@@ -165,6 +165,9 @@ public:
     void setLoadedRunContext(const QString& videoPath,
                              const QString& runDirectory,
                              int keyFrameNum);
+    QString currentRunDirectory() const;
+    QString currentVideoPath() const;
+    int currentKeyFrame() const;
 
     /**
      * @brief Re-run the post-tracking centerline computation with the given params.

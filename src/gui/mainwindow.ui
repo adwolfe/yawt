@@ -1006,7 +1006,7 @@ QToolButton#lastFrameButton {
             </layout>
            </item>
            <item>
-            <widget class="WormTimeline" name="wormTimeline" native="true">
+            <widget class="QStackedWidget" name="timelineStack">
              <property name="minimumSize">
               <size>
                <width>0</width>
@@ -1019,6 +1019,11 @@ QToolButton#lastFrameButton {
                <height>200</height>
               </size>
              </property>
+             <property name="currentIndex">
+              <number>0</number>
+             </property>
+             <widget class="FacingTimeline" name="facingTimeline" native="true"/>
+             <widget class="WormTimeline" name="wormTimeline" native="true"/>
             </widget>
            </item>
           </layout>
@@ -2201,6 +2206,11 @@ QToolButton#lastFrameButton {
    <class>WormTimeline</class>
    <extends>QWidget</extends>
    <header>wormtimeline.h</header>
+  </customwidget>
+  <customwidget>
+   <class>FacingTimeline</class>
+   <extends>QWidget</extends>
+   <header>facingtimeline.h</header>
   </customwidget>
   <customwidget>
    <class>LiveView</class>

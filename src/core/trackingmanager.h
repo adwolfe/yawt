@@ -128,6 +128,9 @@ public:
     void setLoadedRunContext(const QString& videoPath,
                              const QString& runDirectory,
                              int keyFrameNum);
+    QString currentRunDirectory() const { return m_runDirectory; }
+    QString currentVideoPath() const { return m_videoPath; }
+    int currentKeyFrame() const { return m_keyFrameNum; }
 
 public slots:
     /**

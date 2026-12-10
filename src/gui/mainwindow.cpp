@@ -38,6 +38,7 @@
 #include "trackingdatastorage.h"
 #include "version.h"
 #include "wormtimeline.h"
+#include "facingtimeline.h"
 #include "capturepanel.h"
 #include "scaledialog.h"
 #include "../data/videometadatastore.h"
@@ -221,6 +222,31 @@ MainWindow::MainWindow(QWidget *parent)
                 });
         connect(ui->wormTimeline, &WormTimeline::frameScrubbed,
                 this, [this](int frame) { seekFrame(frame); });
+    }
+
+    if (ui->facingTimeline) {
+        connect(ui->facingTimeline, &FacingTimeline::frameScrubbed,
+                this, [this](int frame) { seekFrame(frame); });
+        connect(ui->facingTimeline, &FacingTimeline::pendingHeadTailSwapChanged,
+                ui->videoLoader, &VideoLoader::setPendingHeadTailSwapPreview);
+        connect(ui->facingTimeline, &FacingTimeline::headTailSwapRequested,
+                this, &MainWindow::onHeadTailSwapRequested);
+    }
+
+    // The merge timeline shares this slot with the facing timeline; right-click
+    // swaps between them.
+    if (ui->timelineStack) {
+        ui->timelineStack->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(ui->timelineStack, &QWidget::customContextMenuRequested,
+                this, [this](const QPoint& pos) {
+            QMenu menu(this);
+            const bool onFacing = (ui->timelineStack->currentIndex() == 0);
+            QAction* swap = menu.addAction(onFacing ? tr("Show merge timeline")
+                                                    : tr("Show facing timeline"));
+            if (menu.exec(ui->timelineStack->mapToGlobal(pos)) == swap) {
+                ui->timelineStack->setCurrentIndex(onFacing ? 1 : 0);
+            }
+        });
     }
 
     m_itemTypeDelegate = new ItemTypeDelegate(this);
@@ -967,6 +993,12 @@ void MainWindow::setupConnections() {
         if (m_debugTabActive) { ++m_debugExportGeneration; runDebugExport(true); }
     });
 
+    // The facing timeline shows one worm: whichever is selected in the table.
+    connect(ui->wormTableView->selectionModel(), &QItemSelectionModel::selectionChanged,
+            this, [this](const QItemSelection&, const QItemSelection&) {
+        updateFacingTimeline();
+    });
+
     // Playback speed control
     connect(ui->comboPlaybackSpeed, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &MainWindow::onPlaybackSpeedChanged);
@@ -1022,6 +1054,9 @@ void MainWindow::setupConnections() {
     if (m_appController) {
         connect(m_appController, &AppController::tracksUpdated, this, &MainWindow::acceptTracksFromManager);
         connect(m_appController, &AppController::trackingFinished, this, &MainWindow::updateWormTimeline);
+        connect(m_appController, &AppController::trackingFinished, this, &MainWindow::updateFacingTimeline);
+        // Head/tail assignments are only final once the centerline pass has run.
+        connect(m_appController, &AppController::centerlineFinished, this, &MainWindow::updateFacingTimeline);
     }
 
     // Debug tab — Rerun Centerline button
@@ -1200,6 +1235,200 @@ void MainWindow::updateWormTimeline()
     ui->wormTimeline->setKeyframeFrame(0);
     ui->wormTimeline->setWormColors(idColors);
     ui->wormTimeline->setMergeGroupsByFrame(m_trackingDataStorage->getAllMergeGroups());
+
+    updateFacingTimeline();
+}
+
+int MainWindow::selectedWormId() const
+{
+    if (!ui->wormTableView->selectionModel() || !m_wormProxyModel) return -1;
+
+    const QModelIndexList selected = ui->wormTableView->selectionModel()->selectedRows();
+    if (selected.isEmpty()) return -1;
+
+    const int idCol = static_cast<int>(AnnotationTableModel::Column::ID);
+    const QModelIndex idIndex = m_wormProxyModel->index(selected.first().row(), idCol);
+    if (!idIndex.isValid()) return -1;
+
+    bool ok = false;
+    const int id = m_wormProxyModel->data(idIndex, Qt::DisplayRole).toInt(&ok);
+    return ok ? id : -1;
+}
+
+void MainWindow::updateFacingTimeline()
+{
+    if (!ui->facingTimeline || !m_trackingDataStorage) return;
+
+    int totalFrames = 0;
+    if (ui->videoLoader) totalFrames = ui->videoLoader->getTotalFrames();
+    ui->facingTimeline->setTotalFrames(totalFrames);
+
+    const int wormId = selectedWormId();
+    if (wormId < 0) {
+        ui->facingTimeline->clearSeries();
+        return;
+    }
+
+    const Tracking::AllWormTracks& tracks = m_trackingDataStorage->getAllTracks();
+    const auto trackIt = tracks.find(wormId);
+    if (trackIt == tracks.end() || trackIt->second.empty()) {
+        ui->facingTimeline->clearSeries();
+        return;
+    }
+
+    QColor color(120, 120, 120);
+    if (const TableItems::AnnotationItem* item = m_trackingDataStorage->getItem(wormId)) {
+        color = item->color;
+    }
+
+    ui->facingTimeline->setSeries(
+        WormFacing::computeSeries(trackIt->second, wormId), color);
+
+    if (ui->videoLoader) {
+        ui->facingTimeline->setCurrentFrame(ui->videoLoader->getCurrentFrameNumber());
+    }
+}
+
+void MainWindow::onHeadTailSwapRequested(int wormId,
+                                         int startFrame,
+                                         int endFrame,
+                                         AnnotationCorrections::AnchorMode anchorMode,
+                                         std::optional<int> anchorStartFrame,
+                                         std::optional<int> anchorEndFrame)
+{
+    if (!m_trackingDataStorage) return;
+
+    const QList<int> affectedFrames =
+        m_trackingDataStorage->reverseHeadTailRange(wormId, startFrame, endFrame);
+    if (affectedFrames.isEmpty()) {
+        statusBar()->showMessage(
+            tr("No head/tail assignments found for Worm %1 in frames %2–%3.")
+                .arg(wormId).arg(startFrame).arg(endFrame),
+            4000);
+        return;
+    }
+
+    AnnotationCorrections::Entry entry;
+    entry.action = AnnotationCorrections::Action::HeadTailSwap;
+    entry.wormId = wormId;
+    entry.startFrame = startFrame;
+    entry.endFrame = endFrame;
+    entry.anchorMode = anchorMode;
+    entry.anchorStartFrame = anchorStartFrame;
+    entry.anchorEndFrame = anchorEndFrame;
+    entry.affectedFrames = affectedFrames;
+    m_trackingDataStorage->recordAnnotationCorrection(std::move(entry));
+
+    if (ui->videoLoader) {
+        ui->videoLoader->setTracksToDisplay(m_trackingDataStorage->getAllTracks());
+        ui->videoLoader->update();
+        if (ui->videoLoader->isVideoLoaded()) {
+            const int curFrame = ui->videoLoader->getCurrentFrameNumber();
+            const QImage curImg = ui->videoLoader->getCurrentQImageFrame();
+            if (!curImg.isNull()) {
+                updateMiniLoaderCrop(curFrame, curImg);
+            }
+        }
+    }
+    updateFacingTimeline();
+    if (m_debugTabActive) {
+        ++m_debugExportGeneration;
+        runDebugExport(true);
+    }
+
+    const QString runDir = m_appController ? m_appController->currentRunDirectory() : QString();
+    if (runDir.isEmpty()) {
+        statusBar()->showMessage(
+            tr("Swapped head/tail for Worm %1 (%2 frames); logged in memory (no saved run directory).")
+                .arg(wormId).arg(affectedFrames.size()),
+            5000);
+        return;
+    }
+
+    statusBar()->showMessage(
+        tr("Swapped head/tail for Worm %1 (%2 frames). Saving correction...")
+            .arg(wormId).arg(affectedFrames.size()));
+    saveCorrectionsToCurrentRun();
+}
+
+void MainWindow::saveCorrectionsToCurrentRun()
+{
+    if (!m_trackingDataStorage || !m_appController) return;
+
+    const QString runDir = m_appController->currentRunDirectory();
+    if (runDir.isEmpty()) return;
+
+    if (m_correctionSaveBusy) {
+        m_correctionSavePending = true;
+        return;
+    }
+
+    m_correctionSaveBusy = true;
+    m_correctionSavePending = false;
+
+    WormsJson::Document doc;
+    doc.videoPath = m_appController->currentVideoPath();
+    if (doc.videoPath.isEmpty() && ui->videoLoader) {
+        doc.videoPath = ui->videoLoader->getCurrentVideoPath();
+    }
+    doc.keyFrame = m_appController->currentKeyFrame();
+    for (const TableItems::AnnotationItem& item : m_trackingDataStorage->getAllItems()) {
+        if (item.type == TableItems::ItemType::Worm) {
+            doc.items.append(item);
+        }
+    }
+    doc.tracks = m_trackingDataStorage->getAllTracks();
+    doc.blobsByFrame = m_trackingDataStorage->detectedBlobsSnapshot();
+    doc.mergeGroupsByFrame = m_trackingDataStorage->getAllMergeGroups();
+    doc.tipBaselines = m_trackingDataStorage->getAllTipBaselines();
+    doc.metrics.valid = true;
+    doc.metrics.roiSizeMultiplier = m_trackingDataStorage->getRoiSizeMultiplier();
+    doc.metrics.fixedRoiSize = m_trackingDataStorage->getCurrentFixedRoiSize();
+    doc.metrics.minObservedArea = m_trackingDataStorage->getMinObservedArea();
+    doc.metrics.maxObservedArea = m_trackingDataStorage->getMaxObservedArea();
+    doc.metrics.minObservedAspectRatio = m_trackingDataStorage->getMinObservedAspectRatio();
+    doc.metrics.maxObservedAspectRatio = m_trackingDataStorage->getMaxObservedAspectRatio();
+
+    AnnotationCorrections::Log logSnapshot = m_trackingDataStorage->annotationCorrectionLog();
+    if (logSnapshot.videoPath.isEmpty()) {
+        logSnapshot.videoPath = doc.videoPath;
+    }
+
+    auto* watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher]() {
+        const QString error = watcher->result();
+        watcher->deleteLater();
+        m_correctionSaveBusy = false;
+
+        if (!error.isEmpty()) {
+            YAWT_WARN(lcGuiMainWindow) << "Failed saving head/tail correction:" << error;
+            statusBar()->showMessage(tr("Warning: failed to save correction (%1)").arg(error), 6000);
+        } else {
+            statusBar()->showMessage(tr("Head/tail correction saved to run folder."), 4000);
+        }
+
+        if (m_correctionSavePending) {
+            saveCorrectionsToCurrentRun();
+        }
+    });
+
+    watcher->setFuture(QtConcurrent::run(
+        [runDir, doc = std::move(doc), logSnapshot = std::move(logSnapshot)]() mutable -> QString {
+            const QDir dir(runDir);
+            const QString wormsPath = dir.filePath(QStringLiteral("worms.json"));
+            const QString logPath = dir.filePath(AnnotationCorrections::defaultFileName());
+
+            doc.mergeState = WormsJson::readMergeState(wormsPath);
+
+            QString err;
+            if (!WormsJson::write(wormsPath, doc, &err)) {
+                return QStringLiteral("worms.json: %1").arg(err);
+            }
+            if (!AnnotationCorrections::save(logPath, logSnapshot, &err)) {
+                return QStringLiteral("%1: %2").arg(AnnotationCorrections::defaultFileName(), err);
+            }
+            return QString();
+        }));
 }
 
 
@@ -1617,6 +1846,8 @@ bool MainWindow::loadRunFromDirectoryInternal(const QString& selectedDir) {
         QJsonObject threshold;
         WormsJson::Document worms;
         QList<TableItems::AnnotationItem> roi;
+        AnnotationCorrections::Log correctionLog;
+        bool hasCorrectionLog = false;
     };
     auto* watcher = new QFutureWatcher<std::shared_ptr<LoadedRun>>(this);
     statusBar()->showMessage("Loading run...");
@@ -1644,6 +1875,9 @@ bool MainWindow::loadRunFromDirectoryInternal(const QString& selectedDir) {
             applyThresholdSettings(run->threshold);
             m_trackingDataStorage->applyWormsDocument(std::move(run->worms));
             m_trackingDataStorage->applyRoiPoints(run->roi);
+            if (run->hasCorrectionLog) {
+                m_trackingDataStorage->setAnnotationCorrectionLog(std::move(run->correctionLog));
+            }
             if (m_appController)
                 m_appController->setLoadedRunContext(path, run->runDir, keyFrame);
             ui->videoLoader->updateItemsToDisplay(m_trackingDataStorage->getAllItems());
@@ -1705,6 +1939,15 @@ bool MainWindow::loadRunFromDirectoryInternal(const QString& selectedDir) {
             }
             for (const auto& item : roi.object().value("items").toArray())
                 if (item.isObject()) run->roi.append(WormsJson::itemFromJson(item.toObject()));
+        }
+        const QString corrPath = directory.filePath(AnnotationCorrections::defaultFileName());
+        if (QFileInfo::exists(corrPath)) {
+            QString corrErr;
+            if (AnnotationCorrections::load(corrPath, &run->correctionLog, &corrErr)) {
+                run->hasCorrectionLog = true;
+            } else {
+                qWarning() << "MainWindow: could not load" << corrPath << ":" << corrErr;
+            }
         }
         return run;
     }));
@@ -1773,6 +2016,10 @@ void MainWindow::updateFrameDisplay(int currentFrameNumber, const QImage& curren
 
     if (ui->wormTimeline) {
         ui->wormTimeline->setCurrentFrame(currentFrameNumber);
+    }
+
+    if (ui->facingTimeline) {
+        ui->facingTimeline->setCurrentFrame(currentFrameNumber);
     }
 
     if (ui->focusCheckBox->isChecked() && m_trackingDataStorage) {

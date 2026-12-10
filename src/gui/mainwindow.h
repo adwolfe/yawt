@@ -11,6 +11,8 @@
 #include <QSet>
 #include <QTimer>
 #include <QPointer>
+#include <optional>
+#include "../data/annotationcorrectionlog.h"
 
 // Forward declarations
 namespace Ui { class MainWindow; }
@@ -198,6 +200,18 @@ private:
     void setupInteractionModeButtonGroup(); // Renamed for clarity
     void resizeTableColumns(); // Resize WormTableView columns to fit contents
     void updateWormTimeline();
+    /** Recompute the facing timeline for the worm selected in the worm table. */
+    void updateFacingTimeline();
+    /** Apply a confirmed head/tail swap from FacingTimeline, log it, and persist to the run. */
+    void onHeadTailSwapRequested(int wormId,
+                                 int startFrame,
+                                 int endFrame,
+                                 AnnotationCorrections::AnchorMode anchorMode,
+                                 std::optional<int> anchorStartFrame,
+                                 std::optional<int> anchorEndFrame);
+    void saveCorrectionsToCurrentRun();
+    /** ID of the worm selected in the worm table, or -1 when none is selected. */
+    int selectedWormId() const;
     // Updates the hh:mm:ss label next to framePosition based on m_videoFps.
     void updateVideoTimeLabel(int frameNumber);
     bool applyThresholdSettings(const QJsonObject& obj);
@@ -208,6 +222,8 @@ private:
     void runDebugExport(bool silent);
     bool m_debugExportBusy = false;
     bool m_debugExportPending = false;
+    bool m_correctionSaveBusy = false;
+    bool m_correctionSavePending = false;
     quint64 m_debugExportGeneration = 0;
     QHash<QString, QImage> m_debugImages;
 

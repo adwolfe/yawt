@@ -13,6 +13,7 @@
 #include <vector>
 #include <limits>
 #include "trackingcommon.h"
+#include "annotationcorrectionlog.h"
 #include "../core/centerlinetypes.h"
 
 /**
@@ -419,6 +420,19 @@ public:
      */
     void clearAllTipBaselines();
 
+    // --- Manual head/tail corrections & undo-ready correction log ---
+    /**
+     * @brief Reverse head/tail orientation (centerline point order, headTipIdx/tailTipIdx,
+     *        and derived TrackPoint tips) for @p wormId over the inclusive frame range
+     *        [@p startFrame, @p endFrame].
+     * @return Sorted list of frame numbers that were actually reversed.
+     */
+    QList<int> reverseHeadTailRange(int wormId, int startFrame, int endFrame);
+
+    const AnnotationCorrections::Log& annotationCorrectionLog() const;
+    void setAnnotationCorrectionLog(AnnotationCorrections::Log log);
+    AnnotationCorrections::Entry recordAnnotationCorrection(AnnotationCorrections::Entry entry);
+
 signals:
     /**
      * @brief Emitted when an item is added
@@ -525,6 +539,9 @@ private:
     // Populated by recordTipFeatureSample / recordBodyLengthSample, consumed
     // by the head/tail discriminator in Phase C.
     QMap<int, Centerline::TipFeatureBaseline> m_tipBaselines;
+
+    // Ordered log of manual annotation corrections (e.g., head/tail swaps).
+    AnnotationCorrections::Log m_correctionLog;
     
     // Helper methods
     QColor getNextColor();                                 // Get next color from palette
