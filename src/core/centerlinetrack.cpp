@@ -209,9 +209,12 @@ GapSolution solveGap(const State* left, int leftFrame,
         sol.costSame = cost[m][0];
         sol.costReversed = cost[m][1];
         sol.rightReversed = sol.costReversed < sol.costSame;
+        const int best = sol.rightReversed ? 1 : 0;
+        if (!std::isfinite(cost[m][best])) return sol;
         sol.margin = std::abs(sol.costSame - sol.costReversed);
-        backtrack(m, sol.rightReversed ? 1 : 0, sol.chosen, sol.frameCost);
-        backtrack(m, sol.rightReversed ? 0 : 1, sol.alternative, sol.alternativeCost);
+        backtrack(m, best, sol.chosen, sol.frameCost);
+        if (std::isfinite(cost[m][1 - best]))
+            backtrack(m, 1 - best, sol.alternative, sol.alternativeCost);
     } else {
         // No right anchor: best end state among the last kMaxSkip+1 frames.
         int bestA = -1, bestS = -1;
@@ -243,13 +246,15 @@ GapSolution solveGap(const State* left, int leftFrame,
                             (next ? transitionCost(st, *next, nextFrame - frameAt(a)) : 0.f);
             if (c < best) { best = c; sol.chosen[j] = s; sol.frameCost[j] = c; }
         }
-        sol.skipped.push_back(j);
+        if (sol.chosen[j] >= 0) sol.skipped.push_back(j);
     }
     sol.orientationSupport.assign(frames.size(), 0.f);
     const State* prev = left;
     int prevFrame = leftFrame;
     for (int a = 0; a < m; ++a) {
         const int j = active[a];
+        // A skipped frame can still be unresolved after the neighbour fit.
+        if (sol.chosen[j] < 0) continue;
         const State& st = stateAt(a, sol.chosen[j]);
         if (prev) {
             State flipped = makeState(reversedPoints(st.pts), st.backKind, st.frontKind, st.unary, st.option,
@@ -601,21 +606,15 @@ TrackPassResult processTrackContinuity(const CenterlineFrameContext& ctx,
         }
     }
 
-    std::vector<std::pair<int, int>> weakBridges;   // (left anchor, right anchor) below margin
-    for (size_t a = 1; a < anchors.size(); ++a)
-        if (anchorChain[anchors[a]] != anchorChain[anchors[a - 1]])
-            weakBridges.push_back({anchors[a - 1], anchors[a]});
-    for (const auto& [l, r] : weakBridges) {
+    for (const Gap& gap : gaps) {
+        const int l = gap.leftAnchor, r = gap.rightAnchor;
+        if (l < 0 || r < 0 || !gap.sol.solved || anchorChain[l] == anchorChain[r]) continue;
         ChainLink link;
         link.leftChain = anchorChain[l];
         link.rightChain = anchorChain[r];
-        for (const Gap& g : gaps)
-            if (g.leftAnchor == l && g.rightAnchor == r && g.sol.solved) {
-                // The left chain may itself have been reoriented; the guess is
-                // relative to how each chain was finally written.
-                link.reversed = g.sol.rightReversed != ((anchorSign[l] < 0) != (anchorSign[r] < 0));
-                link.margin = g.sol.margin;
-            }
+        // The guess is relative to how each chain was finally written.
+        link.reversed = gap.sol.rightReversed != ((anchorSign[l] < 0) != (anchorSign[r] < 0));
+        link.margin = gap.sol.margin;
         result.weakLinks.push_back(link);
     }
 
@@ -630,12 +629,22 @@ TrackPassResult processTrackContinuity(const CenterlineFrameContext& ctx,
         const int chain = ref >= 0 ? anchorChain[ref] : chainCount;
         const bool trustedRight = gap.rightAnchor < 0 || gap.leftAnchor < 0 ||
                                   (gap.sol.solved && gap.sol.margin >= config.reviewMargin);
+        const QString alignmentFailure = gap.sol.solved
+            ? QStringLiteral("no route fits its neighbours")
+            : QStringLiteral("no viable centerline sequence through the contact bridge");
+        QString bridgeStatus;
+        if (!trustedRight) {
+            bridgeStatus = gap.sol.solved ? QStringLiteral(" (below review margin; chain breaks)")
+                                          : QStringLiteral(" (no viable bridge; chain breaks)");
+        }
         for (size_t j = 0; j < gap.members.size(); ++j) {
             FrameInfo& fi = frames[gap.members[j]];
             chainOf[fi.index] = chain;
             const int s = gap.sol.chosen.empty() ? -1 : gap.sol.chosen[j];
             if (fi.kind == FrameKind::Clean) {
-                if (s >= 0 && (fi.states[s].reversed != (sign < 0))) {
+                if (s < 0) {
+                    result.review[fi.frame] = alignmentFailure;
+                } else if (fi.states[s].reversed != (sign < 0)) {
                     reverseCenterline(fi.blob.centerline);
                     reverseStoredFrame(io, ctx.wormId, fi.frame,
                                        QStringLiteral("short clean run oriented by contact bridge"));
@@ -671,14 +680,17 @@ TrackPassResult processTrackContinuity(const CenterlineFrameContext& ctx,
                 rec.decisions << QStringLiteral("contact bridge: cost same=%1 reversed=%2 margin=%3%4")
                                      .arg(gap.sol.costSame, 0, 'f', 2).arg(gap.sol.costReversed, 0, 'f', 2)
                                      .arg(gap.sol.margin, 0, 'f', 2)
-                                     .arg(trustedRight ? QString() : QStringLiteral(" (below review margin; chain breaks)"));
+                                     .arg(bridgeStatus);
                 rec.decisions << fi.routes.decisions;
                 rec.decisions << QStringLiteral("contact bridge: %1 routes in window, %2 kept, %3 rejected by length (L=%4)")
                                      .arg(fi.routes.options.size()).arg(fi.states.size() / 2)
                                      .arg(fi.routes.rejectedByLength).arg(gap.length, 0, 'f', 1);
                 if (s < 0) {
+                    const QString reason = fi.states.empty()
+                        ? QStringLiteral("no route within the body-length window") : alignmentFailure;
                     rec.branch = Debug::CenterlineBranch::SelfCrossedUnresolved;
-                    rec.decisions << QStringLiteral("contact bridge: no route within the body-length window; frame unresolved");
+                    rec.decisions << QStringLiteral("contact bridge: %1; frame unresolved").arg(reason);
+                    result.review[fi.frame] = reason;
                 } else {
                     State st = fi.states[s];
                     if (sign < 0) {
@@ -738,7 +750,6 @@ TrackPassResult processTrackContinuity(const CenterlineFrameContext& ctx,
                     rec.decisions << QStringLiteral("contact bridge: frame skipped by the sequence; filled from its neighbours");
                     result.review[fi.frame] = QStringLiteral("bridge skipped this frame (no route fits its neighbours)");
                 }
-                if (s < 0) result.review[fi.frame] = QStringLiteral("no route within the body-length window");
                 if (!trustedRight && !result.review.count(fi.frame))
                     result.review[fi.frame] = QStringLiteral("contact bridge margin %1 below %2")
                         .arg(gap.sol.margin, 0, 'f', 1).arg(config.reviewMargin, 0, 'f', 1);
