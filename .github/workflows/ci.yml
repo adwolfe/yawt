@@ -56,3 +56,52 @@ jobs:
 
       - name: Run CTest suite
         run: ctest --test-dir build --output-on-failure --parallel 4
+
+  build-and-test-windows:
+    name: Windows (MSVC + CTest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSVC x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Qt6 (MSVC 2022 + qtsvg)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.*'
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_msvc2022_64'
+          modules: 'qtsvg'
+          cache: true
+
+      - name: Cache OpenCV 4.10.0 (Windows prebuilt)
+        id: cache-opencv
+        uses: actions/cache@v4
+        with:
+          path: C:\opencv
+          key: opencv-4.10.0-win64-vc16
+
+      - name: Download and extract OpenCV 4.10.0
+        if: steps.cache-opencv.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $url = "https://github.com/opencv/opencv/releases/download/4.10.0/opencv-4.10.0-windows.exe"
+          $installer = "$env:RUNNER_TEMP\opencv-4.10.0-windows.exe"
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          7z x $installer -oC:\ -y | Out-Null
+
+      - name: Configure and build (Release)
+        shell: cmd
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOpenCV_DIR=C:\opencv\build\x64\vc16\lib
+          cmake --build build --parallel
+
+      - name: Run CTest suite
+        shell: cmd
+        run: |
+          set "PATH=C:\opencv\build\x64\vc16\bin;%PATH%"
+          ctest --test-dir build --output-on-failure --parallel 4
