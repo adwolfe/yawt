@@ -41,6 +41,8 @@ private:
 QComboBox* combo(QWidget* parent, const QString& name, const QStringList& labels, const QStringList& values) {
     auto* c = new QComboBox(parent);
     c->setObjectName(name);
+    c->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    c->setMinimumContentsLength(6);
     for (int i = 0; i < labels.size(); ++i) c->addItem(labels[i], values[i]);
     return c;
 }

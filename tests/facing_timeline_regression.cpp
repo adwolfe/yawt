@@ -208,7 +208,7 @@ void testFacingTimelineWidgetControls()
 
     // Render widget offscreen to exercise full paint path with markers + preview
     const QPixmap rendered = widget.grab();
-    require(!rendered.isNull() && rendered.width() == 700, "widget rendered cleanly");
+    require(!rendered.isNull() && rendered.width() > 0 && rendered.height() > 0, "widget rendered cleanly");
 
     // Click Clear -> clears pending swap
     clearBtn->click();

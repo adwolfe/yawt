@@ -295,6 +295,9 @@ static void testUI(const QString& path) {
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
     QApplication::setStyle("Fusion");
+#ifdef Q_OS_WIN
+    QApplication::setFont(QFont("Segoe UI", 9));
+#endif
     QLoggingCategory::setFilterRules("*.debug=false\n*.info=false");
     try {
         QTemporaryDir directory;
