@@ -6,6 +6,14 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
+      platform:
+        description: 'Which platform(s) to package'
+        type: choice
+        options:
+          - all
+          - windows
+          - macos
+        default: all
       release_label:
         description: 'Optional version label for manual artifact naming (e.g. v1.2.1-rc1)'
         required: false
@@ -17,6 +25,7 @@ permissions:
 jobs:
   package-macos:
     name: Package macOS (arm64)
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -62,6 +71,7 @@ jobs:
 
   package-windows:
     name: Package Windows (x64 MSVC)
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'windows'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
