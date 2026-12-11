@@ -142,7 +142,7 @@ static bool loadMergeStateFromWormsJson(
                 pb.holeContourPoints = JsonGeometry::holeContoursFromJson(pbObj.value("holeContourPoints").toArray());
                 for (const QJsonValue& pid : pbObj.value("participatingWormTrackerIDs").toArray())
                     pb.participatingWormTrackerIDs.insert(pid.toInt());
-                pb.selectedByWormTrackerId = pbObj.value("selectedByWormTrackerId").toInt();
+                pb.selectedByWormTrackerId = pbObj.value("selectedByWormTrackerId").toInt(SharedBlob::kUnclaimedTrackerId);
                 list.append(pb);
             }
             outFrameMergeRecords.insert(frameNum, list);
@@ -784,6 +784,7 @@ void TrackingManager::processFrameSpecificMerge(int signedWormId, int frameNumbe
         newSharedBlob.contourPoints = reportedFullBlob.contourPoints;
         newSharedBlob.holeContourPoints = reportedFullBlob.holeContourPoints;
         newSharedBlob.participatingWormTrackerIDs.insert(signedWormId);
+        newSharedBlob.selectedByWormTrackerId = SharedBlob::kUnclaimedTrackerId;
         // newSharedBlob.timeFirstReported = QDateTime::currentDateTime();
 
         blobsOnThisFrame.append(newSharedBlob);
@@ -845,7 +846,8 @@ void TrackingManager::processFrameSpecificSplit(int signedWormId, int frameNumbe
             newSharedBlob.contourPoints = candidate.contourPoints;
             newSharedBlob.holeContourPoints = candidate.holeContourPoints;
             newSharedBlob.participatingWormTrackerIDs.insert(signedWormId);
-            newSharedBlob.selectedByWormTrackerId = 0; // Initially unselected
+        newSharedBlob.selectedByWormTrackerId = SharedBlob::kUnclaimedTrackerId;
+            newSharedBlob.selectedByWormTrackerId = SharedBlob::kUnclaimedTrackerId; // Initially unselected
 
             blobsOnThisFrame.append(newSharedBlob);
             currentBlobId = newSharedBlob.uniqueId;
@@ -967,7 +969,7 @@ bool TrackingManager::attemptImmediateSplitResolution(int signedWormId, int fram
         if (!blobTaken) {
             // Try to find and claim this blob
             for (SharedBlob& blob : m_frameMergeRecords[frameNumber]) {
-                if (blob.uniqueId == preferredBlobId && blob.selectedByWormTrackerId == 0) {
+                if (blob.uniqueId == preferredBlobId && !blob.isClaimed()) {
                     // Claim the blob
                     blob.selectedByWormTrackerId = signedWormId;
 
@@ -1024,7 +1026,7 @@ bool TrackingManager::attemptImmediateSplitResolution(int signedWormId, int fram
 
             // Find all available blobs and calculate distances
             for (SharedBlob& blob : m_frameMergeRecords[frameNumber]) {
-                if (blob.participatingWormTrackerIDs.contains(signedWormId) && blob.selectedByWormTrackerId == 0) {
+                if (blob.participatingWormTrackerIDs.contains(signedWormId) && !blob.isClaimed()) {
                     QPointF blobPos(blob.currentCentroid.x, blob.currentCentroid.y);
                     double dx = blobPos.x() - lastKnownPos.x();
                     double dy = blobPos.y() - lastKnownPos.y();
@@ -1075,7 +1077,7 @@ bool TrackingManager::attemptImmediateSplitResolution(int signedWormId, int fram
 
             // Find any unassigned blob that this worm is participating in
             for (SharedBlob& blob : m_frameMergeRecords[frameNumber]) {
-                if (blob.participatingWormTrackerIDs.contains(signedWormId) && blob.selectedByWormTrackerId == 0) {
+                if (blob.participatingWormTrackerIDs.contains(signedWormId) && !blob.isClaimed()) {
                     // Claim this blob
                     blob.selectedByWormTrackerId = signedWormId;
 

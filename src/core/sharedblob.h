@@ -15,5 +15,9 @@ struct SharedBlob {
     std::vector<std::vector<cv::Point>> holeContourPoints;
     QSet<int> participatingWormTrackerIDs;
     int frameNumber = -1;
-    int selectedByWormTrackerId = -1;
+    // 0 = unclaimed; valid signed tracker IDs are always non-zero (+id forward, -id backward).
+    static constexpr int kUnclaimedTrackerId = 0;
+    int selectedByWormTrackerId = kUnclaimedTrackerId;
+
+    bool isClaimed() const { return selectedByWormTrackerId != kUnclaimedTrackerId; }
 };
