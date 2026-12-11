@@ -1,3 +1,5 @@
+[![Release Binaries](https://github.com/adwolfe/yawt/actions/workflows/release.yml/badge.svg?branch=main)](https://github.com/adwolfe/yawt/actions/workflows/release.yml)
+
 ## YET ANOTHER WORM TRACKER
 
 #### Because why not? 
