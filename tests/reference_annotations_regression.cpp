@@ -257,7 +257,16 @@ static void testUI(const QString& path) {
         window.resize(1206, 735);
         QApplication::processEvents();
         auto* scroll = panel->findChild<QScrollArea*>();
-        check(scroll && scroll->horizontalScrollBar()->maximum() == 0, "reference controls fit the narrow side panel without horizontal scrolling");
+        if (!scroll || scroll->horizontalScrollBar()->maximum() != 0) {
+            const QString msg = scroll
+                ? QString("reference controls fit the narrow side panel without horizontal scrolling "
+                          "(hbarMax=%1 viewportW=%2 contentMinW=%3)")
+                      .arg(scroll->horizontalScrollBar()->maximum())
+                      .arg(scroll->viewport()->width())
+                      .arg(scroll->widget() ? scroll->widget()->minimumSizeHint().width() : -1)
+                : QStringLiteral("missing QScrollArea in ReferenceAnnotationPanel");
+            throw std::runtime_error(msg.toStdString());
+        }
         check(widget<QAbstractButton>(window, "referenceSaveAs")->isVisible(), "save controls remain visible in a small window");
         window.grab().save("/private/tmp/yawt-reference-small-window.png");
         widget<QTabWidget>(window, "tabWidget")->setCurrentIndex(0);

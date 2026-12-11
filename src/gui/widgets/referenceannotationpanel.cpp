@@ -42,7 +42,8 @@ QComboBox* combo(QWidget* parent, const QString& name, const QStringList& labels
     auto* c = new QComboBox(parent);
     c->setObjectName(name);
     c->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    c->setMinimumContentsLength(6);
+    c->setMinimumContentsLength(4);
+    c->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     for (int i = 0; i < labels.size(); ++i) c->addItem(labels[i], values[i]);
     return c;
 }
@@ -67,10 +68,13 @@ ReferenceAnnotationPanel::ReferenceAnnotationPanel(VideoLoader* video, QWidget* 
     m_worm = new QSpinBox(this);
     m_worm->setObjectName("referenceWormId");
     m_worm->setRange(1, std::numeric_limits<int>::max());
-    m_worm->setFixedWidth(80);
+    m_worm->setFixedWidth(68);
     m_worm->setToolTip("A persistent reference ID; it does not have to exist in the tracking results.");
     m_tool = new QComboBox(this);
     m_tool->setObjectName("referenceTool");
+    m_tool->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_tool->setMinimumContentsLength(4);
+    m_tool->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     m_tool->addItems({"Pan / zoom (Esc)", "Position (P)", "End A (A)", "End B (B)", "Centerline (C)"});
     m_tool->setToolTip("Position is an approximate center. For centerlines, click from A toward B; drag vertices to adjust; right-click a vertex to remove it.");
     tools->addWidget(new QLabel("Worm ID", this));
@@ -82,9 +86,9 @@ ReferenceAnnotationPanel::ReferenceAnnotationPanel(VideoLoader* video, QWidget* 
     auto button = [this](QHBoxLayout* row, const QString& text, const QString& name, std::function<void()> action) {
         auto* b = new QToolButton(this);
         b->setText(text);
-        b->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        b->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
         b->setObjectName(name);
-        row->addWidget(b);
+        row->addWidget(b, 1);
         connect(b, &QToolButton::clicked, this, std::move(action));
         return b;
     };
@@ -125,7 +129,7 @@ ReferenceAnnotationPanel::ReferenceAnnotationPanel(VideoLoader* video, QWidget* 
     m_step = new QSpinBox(this);
     m_step->setObjectName("referenceFrameStep");
     m_step->setRange(1, 1000000);
-    m_step->setFixedWidth(80);
+    m_step->setFixedWidth(72);
     m_step->setPrefix("Step ");
     navigation->addWidget(m_step);
     layout->addLayout(navigation);
@@ -147,7 +151,9 @@ ReferenceAnnotationPanel::ReferenceAnnotationPanel(VideoLoader* video, QWidget* 
     m_table->setSelectionMode(QAbstractItemView::SingleSelection);
     m_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_table->verticalHeader()->hide();
+    m_table->horizontalHeader()->setMinimumSectionSize(24);
     m_table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    m_table->setMinimumWidth(0);
     m_table->setMinimumHeight(65);
     m_table->setToolTip("Click a row to select its worm and seek to its frame.");
     layout->addWidget(m_table, 1);
