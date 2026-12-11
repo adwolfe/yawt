@@ -191,6 +191,11 @@ private:
     Tracking::DetectedBlob expandBlobTouchingBoundary(const Tracking::DetectedBlob& initialBlob, 
                                                     QRectF& expandedRoi, const cv::Mat& frame);
     bool detectSplitByAreaReduction(const Tracking::DetectedBlob& currentBlob);
+    bool isMergedAreaBackToSingle(const Tracking::DetectedBlob& currentBlob) const;
+    QList<Tracking::DetectedBlob> filterNearbySplitCandidates(
+        const QList<Tracking::DetectedBlob>& candidates,
+        const QPointF& anchorCenter) const;
+    void updateSingleWormAreaBaseline(const Tracking::DetectedBlob& blob);
     bool detectMergeByAreaIncrease(const Tracking::DetectedBlob& currentBlob);
     Tracking::DetectedBlob findPersistingAnchor(const Tracking::DetectedBlob& currentBlob, 
                                               const cv::Size& frameSize, const FrameProcessingContext& context);
@@ -245,6 +250,14 @@ private:
     Tracking::DetectedBlob m_lastPrimaryBlob; // Characteristics of the blob successfully tracked in the *previous* frame
     Tracking::DetectedBlob m_lastFullBlob;  // basically a state descriptor
         // This is updated *after* processing a frame and choosing a target.
+
+    // Per-worm single-worm area baseline (updated only on clean TrackingSingle frames)
+    // and non-shrinking merge-episode peak area, used to prevent TrackingMerged from
+    // latching onto a single worm after a gradual or low-contrast separation.
+    double m_baselineSingleWormArea = 0.0;
+    int    m_baselineAreaSamples = 0;
+    double m_peakMergedArea = 0.0;
+    double m_peakMergedHullArea = 0.0;
 };
 
 #endif // WORMTRACKER_H

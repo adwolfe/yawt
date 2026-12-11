@@ -759,6 +759,7 @@ void TrackingManager::processFrameSpecificMerge(int signedWormId, int frameNumbe
         // Update the shared blob's representation with this new information
         matchedSharedBlob->currentBoundingBox = matchedSharedBlob->currentBoundingBox.united(reportedFullBlob.boundingBox);
         matchedSharedBlob->currentArea = qMax(matchedSharedBlob->currentArea, reportedFullBlob.area); // ideally should not change
+        matchedSharedBlob->currentConvexHullArea = qMax(matchedSharedBlob->currentConvexHullArea, reportedFullBlob.convexHullArea);
         if (!reportedFullBlob.contourPoints.empty()) {
             matchedSharedBlob->contourPoints = reportedFullBlob.contourPoints;
             matchedSharedBlob->holeContourPoints = reportedFullBlob.holeContourPoints;
@@ -781,6 +782,7 @@ void TrackingManager::processFrameSpecificMerge(int signedWormId, int frameNumbe
             newSharedBlob.currentCentroid = cv::Point2f(static_cast<float>(reportedFullBlob.centroid.x()), static_cast<float>(reportedFullBlob.centroid.y()));
         }
         newSharedBlob.currentArea = reportedFullBlob.area;
+        newSharedBlob.currentConvexHullArea = reportedFullBlob.convexHullArea;
         newSharedBlob.contourPoints = reportedFullBlob.contourPoints;
         newSharedBlob.holeContourPoints = reportedFullBlob.holeContourPoints;
         newSharedBlob.participatingWormTrackerIDs.insert(signedWormId);
@@ -807,20 +809,25 @@ void TrackingManager::processFrameSpecificSplit(int signedWormId, int frameNumbe
 
     // Step 1: Create SharedBlobIds for all split candidates if they don't exist
     QList<int> candidateSharedBlobIds;
+    QSet<int> matchedSharedBlobIdsThisCall; // Prevent distinct post-split blobs from collapsing into one SharedBlob
     int chosenCandidateSharedBlobId = -1; // Track which shared blob ID corresponds to the chosen candidate
+    double closestChosenDistSq = std::numeric_limits<double>::max();
+    int closestChosenSharedBlobId = -1;
 
     for (const Tracking::DetectedBlob& candidate : allSplitCandidates) {
         if (!candidate.isValid) continue;
 
-        // Check if this candidate matches an existing shared blob
+        // Check if this candidate matches an existing shared blob not already used by another candidate in this split.
+        // Require IoU > SHARED_BLOB_IOU_THRESHOLD (not mere containment in a larger merged bbox) so two smaller
+        // post-split worms inside a previously recorded merged bounding box stay distinct SharedBlobs.
         SharedBlob* existingBlob = nullptr;
+        double bestIou = SHARED_BLOB_IOU_THRESHOLD;
         for (SharedBlob& blob : blobsOnThisFrame) {
+            if (matchedSharedBlobIdsThisCall.contains(blob.uniqueId)) continue;
             double iou = calculateIoU(candidate.boundingBox, blob.currentBoundingBox);
-            bool isContained = blob.currentBoundingBox.contains(candidate.centroid);
-
-            if (iou > SHARED_BLOB_IOU_THRESHOLD || (isContained && iou > 0.01)) {
+            if (iou > bestIou) {
+                bestIou = iou;
                 existingBlob = &blob;
-                break;
             }
         }
 
@@ -832,7 +839,11 @@ void TrackingManager::processFrameSpecificSplit(int signedWormId, int frameNumbe
                 existingBlob->contourPoints = candidate.contourPoints;
                 existingBlob->holeContourPoints = candidate.holeContourPoints;
             }
+            if (candidate.convexHullArea > 0.0) {
+                existingBlob->currentConvexHullArea = candidate.convexHullArea;
+            }
             currentBlobId = existingBlob->uniqueId;
+            matchedSharedBlobIdsThisCall.insert(currentBlobId);
             candidateSharedBlobIds.append(currentBlobId);
             TRACKING_DEBUG().noquote() << QString("TM: %1|FN%2|Matched existing SharedBlobID:").arg(signedWormId).arg(frameNumber) << currentBlobId;
         } else {
@@ -843,24 +854,37 @@ void TrackingManager::processFrameSpecificSplit(int signedWormId, int frameNumbe
             newSharedBlob.currentBoundingBox = candidate.boundingBox;
             newSharedBlob.currentCentroid = cv::Point2f(static_cast<float>(candidate.centroid.x()), static_cast<float>(candidate.centroid.y()));
             newSharedBlob.currentArea = candidate.area;
+            newSharedBlob.currentConvexHullArea = candidate.convexHullArea;
             newSharedBlob.contourPoints = candidate.contourPoints;
             newSharedBlob.holeContourPoints = candidate.holeContourPoints;
             newSharedBlob.participatingWormTrackerIDs.insert(signedWormId);
-        newSharedBlob.selectedByWormTrackerId = SharedBlob::kUnclaimedTrackerId;
             newSharedBlob.selectedByWormTrackerId = SharedBlob::kUnclaimedTrackerId; // Initially unselected
 
             blobsOnThisFrame.append(newSharedBlob);
             currentBlobId = newSharedBlob.uniqueId;
+            matchedSharedBlobIdsThisCall.insert(currentBlobId);
             candidateSharedBlobIds.append(currentBlobId);
             TRACKING_DEBUG().noquote() << QString("TM: %1|FN%2|Created new SharedBlobID:").arg(signedWormId).arg(frameNumber) << currentBlobId << "for split candidate";
         }
 
-        // Check if this is the chosen candidate (by comparing centroids)
+        // Check if this is the chosen candidate (exact match first, nearest centroid fallback for
+        // boundary splits where chosenCandidate is an overlap sub-blob from findPersistingComponent).
         if (qFuzzyCompare(candidate.centroid.x(), chosenCandidate.centroid.x()) &&
             qFuzzyCompare(candidate.centroid.y(), chosenCandidate.centroid.y())) {
             chosenCandidateSharedBlobId = currentBlobId;
             TRACKING_DEBUG().noquote() << QString("TM: %1|FN%2|Identified chosen candidate as SharedBlobID:").arg(signedWormId).arg(frameNumber) << currentBlobId;
         }
+        if (chosenCandidate.isValid) {
+            const double distSq = Tracking::sqDistance(candidate.centroid, chosenCandidate.centroid);
+            if (distSq < closestChosenDistSq) {
+                closestChosenDistSq = distSq;
+                closestChosenSharedBlobId = currentBlobId;
+            }
+        }
+    }
+
+    if (chosenCandidateSharedBlobId == -1 && closestChosenSharedBlobId != -1) {
+        chosenCandidateSharedBlobId = closestChosenSharedBlobId;
     }
 
     // Set the preferred blob for this worm to be the chosen candidate
@@ -978,6 +1002,7 @@ bool TrackingManager::attemptImmediateSplitResolution(int signedWormId, int fram
                     blobToAssign.centroid = QPointF(blob.currentCentroid.x, blob.currentCentroid.y);
                     blobToAssign.boundingBox = blob.currentBoundingBox;
                     blobToAssign.area = blob.currentArea;
+                    blobToAssign.convexHullArea = blob.currentConvexHullArea;
                     blobToAssign.contourPoints = blob.contourPoints;
                     blobToAssign.holeContourPoints = blob.holeContourPoints;
 
@@ -1060,6 +1085,7 @@ bool TrackingManager::attemptImmediateSplitResolution(int signedWormId, int fram
                 blobToAssign.centroid = QPointF(closestBlob->currentCentroid.x, closestBlob->currentCentroid.y);
                 blobToAssign.boundingBox = closestBlob->currentBoundingBox;
                 blobToAssign.area = closestBlob->currentArea;
+                blobToAssign.convexHullArea = closestBlob->currentConvexHullArea;
                 blobToAssign.contourPoints = closestBlob->contourPoints;
                 blobToAssign.holeContourPoints = closestBlob->holeContourPoints;
 
@@ -1089,6 +1115,7 @@ bool TrackingManager::attemptImmediateSplitResolution(int signedWormId, int fram
                     blobToAssign.centroid = QPointF(blob.currentCentroid.x, blob.currentCentroid.y);
                     blobToAssign.boundingBox = blob.currentBoundingBox;
                     blobToAssign.area = blob.currentArea;
+                    blobToAssign.convexHullArea = blob.currentConvexHullArea;
                     blobToAssign.contourPoints = blob.contourPoints;
                     blobToAssign.holeContourPoints = blob.holeContourPoints;
 

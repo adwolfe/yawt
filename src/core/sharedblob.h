@@ -11,6 +11,7 @@ struct SharedBlob {
     QRectF currentBoundingBox;
     cv::Point2f currentCentroid;
     double currentArea = 0.0;
+    double currentConvexHullArea = 0.0;
     std::vector<cv::Point> contourPoints;
     std::vector<std::vector<cv::Point>> holeContourPoints;
     QSet<int> participatingWormTrackerIDs;

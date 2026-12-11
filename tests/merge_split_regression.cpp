@@ -1,0 +1,297 @@
+#include "core/wormtracker.h"
+#include "core/trackingmanager.h"
+#include "data/trackingcommon.h"
+
+#include <QCoreApplication>
+#include <QEventLoop>
+#include <QTimer>
+#include <opencv2/imgproc.hpp>
+#include <cmath>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+void require(bool cond, const std::string& msg)
+{
+    if (!cond) throw std::runtime_error("FAILED: " + msg);
+}
+
+// Draw a capsule-shaped worm onto a binary CV_8UC1 frame.
+void drawWorm(cv::Mat& frame, cv::Point p1, cv::Point p2, int thickness = 7)
+{
+    cv::line(frame, p1, p2, cv::Scalar(255), thickness, cv::LINE_8);
+}
+
+struct RecordedFrame {
+    int frame = -1;
+    Tracking::TrackerState state = Tracking::TrackerState::Idle;
+    Tracking::DetectedBlob primary;
+    Tracking::DetectedBlob full;
+    QList<Tracking::DetectedBlob> splitCandidates;
+};
+
+// Drive a single WormTracker synchronously over synthetic frames, resolving any
+// PausedForSplit by picking the candidate closest to a supplied target point.
+std::vector<RecordedFrame> runSingleTracker(
+    int wormId,
+    const std::vector<cv::Mat>& frames,
+    const QRectF& initialWindow,
+    std::function<Tracking::DetectedBlob(int, const QList<Tracking::DetectedBlob>&)> splitResolver = nullptr)
+{
+    std::vector<RecordedFrame> log;
+    WormTracker tracker(wormId, initialWindow, WormTracker::TrackingDirection::Forward, 0);
+    tracker.setFrames(&frames);
+
+    QEventLoop loop;
+    QObject::connect(&tracker, &WormTracker::positionUpdated,
+                     [&](int, int fn, const Tracking::DetectedBlob& primary,
+                         const Tracking::DetectedBlob& full, QRectF,
+                         Tracking::TrackerState st, const QList<Tracking::DetectedBlob>& cands) {
+        log.push_back({fn, st, primary, full, cands});
+        if (st == Tracking::TrackerState::PausedForSplit) {
+            Tracking::DetectedBlob chosen = primary;
+            if (splitResolver) {
+                chosen = splitResolver(fn, cands);
+            } else if (!cands.isEmpty()) {
+                chosen = cands.first();
+            }
+            QMetaObject::invokeMethod(&tracker, "resumeTrackingWithAssignedTarget",
+                                      Qt::QueuedConnection, Q_ARG(Tracking::DetectedBlob, chosen));
+        }
+    });
+    QObject::connect(&tracker, &WormTracker::finished, &loop, &QEventLoop::quit);
+
+    tracker.startTracking();
+    QTimer::singleShot(10000, &loop, &QEventLoop::quit);
+    loop.exec();
+    return log;
+}
+
+// Scenario 1: Body-on-body low-area overlap (merged area drops to ~1.15x before separating,
+// so single-frame area ratio on separation is > 0.80 — previously latched in TrackingMerged forever).
+void testBodyOnBodyOverlapSplit()
+{
+    const cv::Size sz(300, 300);
+    std::vector<cv::Mat> frames;
+    for (int f = 0; f < 30; ++f) {
+        cv::Mat img = cv::Mat::zeros(sz, CV_8UC1);
+        if (f < 8) {
+            // Separated: Worm 1 at y=130, Worm 2 at y=170 (each ~22x7 capsule, area ~180)
+            drawWorm(img, {140, 130}, {162, 130}, 7);
+            drawWorm(img, {140, 170}, {162, 170}, 7);
+        } else if (f < 12) {
+            // Merged side-by-side (~320 px², triggers >1.3x merge)
+            drawWorm(img, {136, 147}, {166, 147}, 7);
+            drawWorm(img, {140, 154}, {168, 154}, 7);
+        } else if (f < 15) {
+            // Heavy body-on-body overlap (~215 px², only ~1.18x single worm area!)
+            drawWorm(img, {140, 149}, {162, 149}, 7);
+            drawWorm(img, {141, 152}, {163, 152}, 7);
+        } else {
+            // Clean separation! Both worms drift apart vertically by 2 px/frame.
+            const int sep = 10 + (f - 15) * 2;
+            drawWorm(img, {140, 150 - sep}, {162, 150 - sep}, 7);
+            drawWorm(img, {140, 150 + sep}, {162, 150 + sep}, 7);
+        }
+        frames.push_back(img);
+    }
+
+    const QRectF initWindow(151 - 28, 130 - 28, 56, 56);
+    bool sawMerged = false;
+    bool sawSplit = false;
+    int splitFrame = -1;
+
+    // Don't throw from inside a Qt slot; capture failures and check after loop.exec().
+    std::string callbackError;
+    auto log = runSingleTracker(1, frames, initWindow,
+        [&](int fn, const QList<Tracking::DetectedBlob>& cands) {
+            sawSplit = true;
+            splitFrame = fn;
+            if (cands.size() < 2) {
+                callbackError = "body-on-body split must surface both separated blobs (got " +
+                                std::to_string(cands.size()) + " at frame " + std::to_string(fn) + ")";
+                return cands.isEmpty() ? Tracking::DetectedBlob{} : cands.first();
+            }
+            // Pick upper worm (smaller y)
+            Tracking::DetectedBlob upper = cands.first();
+            for (const auto& c : cands) {
+                if (c.centroid.y() < upper.centroid.y()) upper = c;
+            }
+            return upper;
+        });
+    if (!callbackError.empty()) throw std::runtime_error("FAILED: " + callbackError);
+
+    for (const auto& rec : log) {
+        if (rec.state == Tracking::TrackerState::TrackingMerged) sawMerged = true;
+    }
+
+    require(sawMerged, "tracker entered TrackingMerged during overlap");
+    require(sawSplit, "tracker exited TrackingMerged via PausedForSplit after body-on-body overlap");
+    require(splitFrame >= 15 && splitFrame <= 17, "split detected promptly at separation (frame " + std::to_string(splitFrame) + ")");
+    require(!log.empty() && log.back().state == Tracking::TrackerState::TrackingSingle,
+            "tracker finished in TrackingSingle (not latched in TrackingMerged)");
+    require(log.back().primary.isValid && log.back().primary.centroid.y() < 120.0,
+            "tracker followed upper worm cleanly after split");
+}
+
+// Scenario 2: Single worm coiling tightly (both area and convex hull drop >25%).
+// Must stay TrackingSingle and never trigger a spurious PausedForSplit.
+void testSingleWormCoilDoesNotSplit()
+{
+    const cv::Size sz(200, 200);
+    std::vector<cv::Mat> frames;
+    for (int f = 0; f < 15; ++f) {
+        cv::Mat img = cv::Mat::zeros(sz, CV_8UC1);
+        if (f < 7) {
+            // Extended worm: large convex hull & area
+            drawWorm(img, {80, 100}, {120, 100}, 7);
+        } else {
+            // Tightly coiled worm: much smaller convex hull and area (>30% drop in both)
+            cv::circle(img, {100, 100}, 9, cv::Scalar(255), cv::FILLED);
+            cv::circle(img, {100, 100}, 4, cv::Scalar(0), cv::FILLED);
+        }
+        frames.push_back(img);
+    }
+
+    const QRectF initWindow(100 - 30, 100 - 30, 60, 60);
+    auto log = runSingleTracker(1, frames, initWindow);
+
+    for (const auto& rec : log) {
+        require(rec.state != Tracking::TrackerState::PausedForSplit,
+                "single coiled worm must never trigger PausedForSplit");
+        require(rec.state == Tracking::TrackerState::TrackingSingle,
+                "single coiled worm stays TrackingSingle");
+    }
+}
+
+// Scenario 3: Still-merged cluster (~2.0x area) with an unrelated Worm C passing through
+// the edge of the search window. Must NOT false-split while merged blob is still 2x size.
+void testMergedClusterIgnoresPasserby()
+{
+    const cv::Size sz(300, 300);
+    std::vector<cv::Mat> frames;
+    for (int f = 0; f < 20; ++f) {
+        cv::Mat img = cv::Mat::zeros(sz, CV_8UC1);
+        if (f < 6) {
+            // Single worm baseline (~180 px²)
+            drawWorm(img, {140, 150}, {162, 150}, 7);
+        } else {
+            // Merged pair (~360 px²) stays merged at center
+            drawWorm(img, {136, 146}, {166, 146}, 7);
+            drawWorm(img, {136, 154}, {166, 154}, 7);
+            if (f >= 10 && f <= 15) {
+                // Unrelated passerby Worm C inside search window corner
+                drawWorm(img, {128, 125}, {148, 125}, 6);
+            }
+        }
+        frames.push_back(img);
+    }
+
+    const QRectF initWindow(151 - 35, 150 - 35, 70, 70);
+    auto log = runSingleTracker(1, frames, initWindow);
+
+    bool sawMergedDuringPasserby = false;
+    for (const auto& rec : log) {
+        if (rec.frame >= 10 && rec.frame <= 15) {
+            require(rec.state != Tracking::TrackerState::PausedForSplit,
+                    "still-merged 2x cluster must not false-split when passerby enters ROI");
+            if (rec.state == Tracking::TrackerState::TrackingMerged) {
+                sawMergedDuringPasserby = true;
+            }
+        }
+    }
+    require(sawMergedDuringPasserby, "remained in TrackingMerged while passerby passed");
+}
+
+// Scenario 4: Gradual / low-contrast separation where single-frame area ratio on the
+// exact split frame is > 0.80 (so detectSplitByAreaReduction() returns false).
+// Verifies that baseline-return / merge-peak recovery catches the split instead of
+// latching TrackingMerged onto a single worm forever.
+void testLowContrastSeparationDoesNotLatch()
+{
+    const cv::Size sz(300, 300);
+    std::vector<cv::Mat> frames;
+    for (int f = 0; f < 28; ++f) {
+        cv::Mat img = cv::Mat::zeros(sz, CV_8UC1);
+        if (f < 8) {
+            // Single worm baseline (~214 px²)
+            drawWorm(img, {140, 130}, {162, 130}, 7);
+            drawWorm(img, {140, 170}, {162, 170}, 7);
+        } else if (f < 11) {
+            // Merged (~514 px² -> enters TrackingMerged, peak = 514)
+            drawWorm(img, {136, 147}, {166, 147}, 7);
+            drawWorm(img, {140, 154}, {168, 154}, 7);
+        } else if (f < 15) {
+            // Almost complete 100% body-on-body stack (offset by just 1 px -> area ~235 px²,
+            // ~1.10x single worm! Single blob only, so must stay merged rather than splitting into 1 blob).
+            // Wait: transition gradually on f=11..14: 380 -> 310 -> 265 -> 240 so no single-frame
+            // step hits < 0.80 while stacked!
+            const int offset = std::max(1, 5 - (f - 11)); // 5, 4, 3, 2, 1
+            drawWorm(img, {140, 150}, {162, 150}, 7);
+            drawWorm(img, {140, 150 + offset}, {162, 150 + offset}, 7);
+        } else {
+            // Separates on frame 15 from ~240 px² to two ~214 px² blobs!
+            // Single-frame area ratio is 214/240 = 0.89 (>= 0.80 -> detectSplitByAreaReduction == false!).
+            const int sep = 10 + (f - 15) * 2;
+            drawWorm(img, {140, 150 - sep}, {162, 150 - sep}, 7);
+            drawWorm(img, {140, 150 + sep}, {162, 150 + sep}, 7);
+        }
+        frames.push_back(img);
+    }
+
+    const QRectF initWindow(151 - 28, 130 - 28, 56, 56);
+    bool sawMerged = false;
+    bool sawSplit = false;
+    int splitFrame = -1;
+    std::string callbackError;
+
+    auto log = runSingleTracker(1, frames, initWindow,
+        [&](int fn, const QList<Tracking::DetectedBlob>& cands) {
+            sawSplit = true;
+            splitFrame = fn;
+            if (cands.size() < 2) {
+                callbackError = "low-contrast split must surface >=2 blobs (got " +
+                                std::to_string(cands.size()) + " at frame " + std::to_string(fn) + ")";
+                return cands.isEmpty() ? Tracking::DetectedBlob{} : cands.first();
+            }
+            Tracking::DetectedBlob lower = cands.first();
+            for (const auto& c : cands) {
+                if (c.centroid.y() > lower.centroid.y()) lower = c;
+            }
+            return lower;
+        });
+    if (!callbackError.empty()) throw std::runtime_error("FAILED: " + callbackError);
+
+    for (const auto& rec : log) {
+        if (rec.state == Tracking::TrackerState::TrackingMerged) sawMerged = true;
+    }
+    require(sawMerged, "entered TrackingMerged in low-contrast scenario");
+    require(sawSplit, "exited TrackingMerged even when single-frame area ratio >= 0.80");
+    require(splitFrame >= 15 && splitFrame <= 16,
+            "detected low-contrast separation promptly (frame " + std::to_string(splitFrame) + ")");
+    require(!log.empty() && log.back().state == Tracking::TrackerState::TrackingSingle,
+            "finished in TrackingSingle after low-contrast split");
+    require(log.back().primary.isValid && log.back().primary.centroid.y() > 170.0,
+            "followed lower worm cleanly after split");
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    QCoreApplication app(argc, argv);
+    try {
+        testBodyOnBodyOverlapSplit();
+        testSingleWormCoilDoesNotSplit();
+        testMergedClusterIgnoresPasserby();
+        testLowContrastSeparationDoesNotLatch();
+    } catch (const std::exception& ex) {
+        std::cerr << ex.what() << std::endl;
+        return 1;
+    }
+    std::cout << "merge_split_regression: all checks passed" << std::endl;
+    return 0;
+}
