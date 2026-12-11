@@ -148,6 +148,17 @@ for %%D in (vcruntime140.dll vcruntime140_1.dll msvcp140.dll concrt140.dll) do (
     call :copy_from_path "%%D" "%APP_DIR%"
 )
 
+if exist "%ROOT_DIR%\plugins" (
+    call :print_step "Copying bundled plot plugins"
+    if not exist "%APP_DIR%\plugins" mkdir "%APP_DIR%\plugins" || exit /b 1
+    for %%P in ("%ROOT_DIR%\plugins\*.yaml" "%ROOT_DIR%\plugins\*.yml") do (
+        if exist "%%~fP" (
+            copy /y "%%~fP" "%APP_DIR%\plugins\" >nul
+            echo Copied plugins\%%~nxP
+        )
+    )
+)
+
 if "%CREATE_ARCHIVE%"=="1" (
     call :print_step "Creating zip archive"
     set "ARCHIVE=%PACKAGE_ABS%\%APP_NAME%-windows-%BUILD_TYPE%.zip"

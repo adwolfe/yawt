@@ -34,6 +34,12 @@ QString YawtPaths::bundledPluginDir()
     const QString bundledDir = QDir(resourcesDir).absoluteFilePath("plugins");
     if (QDir(bundledDir).exists())
         return QDir::cleanPath(bundledDir);
+#else
+    // On Windows/Linux, bundled plugins live in plugins/ next to the executable.
+    const QString bundledDir =
+        QDir(QCoreApplication::applicationDirPath()).absoluteFilePath("plugins");
+    if (QDir(bundledDir).exists())
+        return QDir::cleanPath(bundledDir);
 #endif
     return {};
 }
