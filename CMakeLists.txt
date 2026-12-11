@@ -54,10 +54,8 @@ if(NOT OpenCV_FOUND)
 endif()
 message(STATUS "OpenCV ${OpenCV_VERSION} found: ${OpenCV_DIR}")
 
-# List of sources (updated to reflect new organization under src/)
-set(SOURCES
-    main.cpp
-
+# Library sources shared by the main yawt executable and CTest regression targets
+set(LIB_SOURCES
     # Models
     src/models/lostsegmenttablemodel.cpp
     src/models/annotationtablemodel.cpp
@@ -121,6 +119,7 @@ set(SOURCES
 
     # Utils
     src/utils/debugutils.cpp
+    src/utils/loggingcategories.cpp
     src/utils/thresholdingutils.cpp
     src/utils/cvimageutils.cpp
     src/utils/yawtpaths.cpp
@@ -257,33 +256,6 @@ set_source_files_properties(${CMAKE_SOURCE_DIR}/resources/icon.icns PROPERTIES
 
 set(APP_ICON_MAC ${CMAKE_SOURCE_DIR}/resources/icon.icns)
 
-# Create the executable
-if(WIN32)
-  set(APP_ICON_RESOURCE_WINDOWS ${CMAKE_SOURCE_DIR}/yawt.rc)
-  add_executable(${PROJECT_NAME} WIN32
-        ${SOURCES} ${HEADERS} ${UIS} ${RESOURCES} ${APP_ICON_RESOURCE_WINDOWS}
-    )
-else()
-  add_executable(${PROJECT_NAME} MACOSX_BUNDLE
-        ${SOURCES} ${HEADERS} ${UIS} ${RESOURCES} ${APP_ICON_MAC} ${BUNDLED_PLUGINS}
-    )
-endif()
-
-set_target_properties(${PROJECT_NAME} PROPERTIES
-    MACOSX_BUNDLE TRUE
-    MACOSX_BUNDLE_INFO_PLIST ${CMAKE_SOURCE_DIR}/Info.plist
-)
-
-# Link Qt and OpenCV
-target_link_libraries(${PROJECT_NAME}
-    Qt6::Core
-    Qt6::Gui
-    Qt6::Widgets
-    Qt6::Svg
-    Qt6::Concurrent
-    ${OpenCV_LIBS}
-)
-
 # Generate version header into the build directory
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/version.h.in"
@@ -292,8 +264,67 @@ configure_file(
 )
 include_directories("${CMAKE_CURRENT_BINARY_DIR}")
 
+# Compile all application sources once into an OBJECT library shared by yawt and CTest targets.
+# Using OBJECT (rather than STATIC) preserves Qt resource (.qrc) static initializers automatically.
+add_library(yawt_lib OBJECT
+    ${LIB_SOURCES} ${HEADERS} ${UIS} ${RESOURCES}
+)
+target_link_libraries(yawt_lib PUBLIC
+    Qt6::Core
+    Qt6::Gui
+    Qt6::Widgets
+    Qt6::Svg
+    Qt6::Concurrent
+    ${OpenCV_LIBS}
+)
+
+# Create the main executable
+if(WIN32)
+  set(APP_ICON_RESOURCE_WINDOWS ${CMAKE_SOURCE_DIR}/yawt.rc)
+  add_executable(${PROJECT_NAME} WIN32
+        main.cpp ${APP_ICON_RESOURCE_WINDOWS}
+    )
+else()
+  add_executable(${PROJECT_NAME} MACOSX_BUNDLE
+        main.cpp ${APP_ICON_MAC} ${BUNDLED_PLUGINS}
+    )
+endif()
+
+set_target_properties(${PROJECT_NAME} PROPERTIES
+    MACOSX_BUNDLE TRUE
+    MACOSX_BUNDLE_INFO_PLIST ${CMAKE_SOURCE_DIR}/Info.plist
+)
+
+target_link_libraries(${PROJECT_NAME} PRIVATE yawt_lib)
+
 # Optional: install target path (similar to .pro file behavior)
 install(TARGETS ${PROJECT_NAME} DESTINATION bin)
+
+# --- Regression Test Suite (CTest) ---
+# Run all tests with: cmake --build build && ctest --test-dir build --output-on-failure -j4
+include(CTest)
+if(BUILD_TESTING)
+  set(YAWT_REGRESSION_TESTS
+      background_subtraction_regression
+      centerline_endpoint_regression
+      disk_access_regression
+      facing_timeline_regression
+      merge_split_regression
+      reference_annotations_regression
+      time_crop_regression
+      tracking_export_regression
+      tracking_repeatability_regression
+  )
+  foreach(test_name IN LISTS YAWT_REGRESSION_TESTS)
+    add_executable(${test_name} tests/${test_name}.cpp)
+    target_link_libraries(${test_name} PRIVATE yawt_lib)
+    add_test(NAME ${test_name} COMMAND ${test_name})
+    set_tests_properties(${test_name} PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;YAWT_REPO_ROOT=${CMAKE_SOURCE_DIR}"
+        TIMEOUT 180
+    )
+  endforeach()
+endif()
 
 # Custom deployment target for macOS app bundle
 if(APPLE)

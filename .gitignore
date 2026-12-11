@@ -3,7 +3,6 @@
 .claude/
 CMakeFiles/
 dist/
-.github/
 .vscode/
 .zed/
 *~

@@ -5,7 +5,6 @@
 #include <opencv2/core.hpp>
 #include <QCommandLineParser>
 #include "src/utils/debugutils.h"
-#define LOGGING_CATEGORIES_DEFINE
 #include "src/utils/loggingcategories.h"
 
 int main(int argc, char *argv[])
