@@ -8,7 +8,9 @@
 #include <limits>
 #include <queue>
 #include <opencv2/imgproc.hpp>
+#if __has_include(<opencv2/geometry.hpp>)
 #include <opencv2/geometry.hpp>
+#endif
 
 // Frames an end may stay unobserved before its last position stops mattering.
 static constexpr int kMaxTipAge = 60;

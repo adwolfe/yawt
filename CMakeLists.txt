@@ -7,6 +7,10 @@ project(yawt LANGUAGES CXX VERSION 1.3.1)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+if(WIN32)
+  add_compile_definitions(NOMINMAX _USE_MATH_DEFINES)
+endif()
+
 # Enable automatic processing of Qt files
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTOUIC ON)

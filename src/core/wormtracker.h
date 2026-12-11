@@ -78,7 +78,9 @@
 
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
+#if __has_include(<opencv2/geometry.hpp>)
 #include <opencv2/geometry.hpp>
+#endif
 
 #include "trackingcommon.h" // Defines Tracking::DetectedBlob
 

@@ -23,7 +23,9 @@
 #include <stdexcept>
 #ifdef Q_OS_UNIX
 #include <csignal>
+#ifdef Q_OS_UNIX
 #include <sys/resource.h>
+#endif
 #endif
 
 static void check(bool condition, const char* message) {

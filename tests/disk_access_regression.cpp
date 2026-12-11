@@ -28,7 +28,9 @@
 #include <functional>
 #include <stdexcept>
 #ifdef Q_OS_UNIX
+#ifdef Q_OS_UNIX
 #include <sys/stat.h>
+#endif
 #include <condition_variable>
 #include <mutex>
 #include <thread>
