@@ -344,6 +344,7 @@ void TrackingManager::startFullTrackingProcess(
     m_finalTracks.clear();
     m_individualTrackerProgress.clear();
     m_frameMergeRecords.clear();
+    m_singleWormBlobsByFrame.clear();
     m_splitResolutionMap.clear();
     m_wormToSharedBlobIdMap.clear();
     m_headTailSwapData.clear();
@@ -547,6 +548,7 @@ void TrackingManager::cleanupThreadsAndObjects() {
 
     // Clear all data structures related to split resolution with forced deallocation
     m_frameMergeRecords.clear();
+    m_singleWormBlobsByFrame.clear();
     QMap<int, QList<SharedBlob>>().swap(m_frameMergeRecords);
 
     m_splitResolutionMap.clear();
@@ -697,6 +699,9 @@ void TrackingManager::handleFrameUpdate(int reportingConceptualWormId,
 
     if (currentState == Tracking::TrackerState::TrackingSingle || currentState == Tracking::TrackerState::TrackingLost) {
         m_wormToSharedBlobIdMap[signedWormId] = -1; // No longer part of a specific shared blob
+        if (currentState == Tracking::TrackerState::TrackingSingle && fullBlob.isValid) {
+            m_singleWormBlobsByFrame[frameNumber][signedWormId] = fullBlob.boundingBox;
+        }
     } else if (currentState == Tracking::TrackerState::TrackingMerged) {
         if (fullBlob.isValid) {
             processFrameSpecificMerge(signedWormId, frameNumber, fullBlob, reportingTrackerInstance);
@@ -991,9 +996,10 @@ bool TrackingManager::attemptImmediateSplitResolution(int signedWormId, int fram
         }
 
         if (!blobTaken) {
-            // Try to find and claim this blob
+            // Try to find and claim this blob (unless already owned by another TrackingSingle worm)
             for (SharedBlob& blob : m_frameMergeRecords[frameNumber]) {
-                if (blob.uniqueId == preferredBlobId && !blob.isClaimed()) {
+                if (blob.uniqueId == preferredBlobId && !blob.isClaimed() &&
+                    !isBlobOccupiedByOtherSingleWorm(signedWormId, frameNumber, blob.currentBoundingBox)) {
                     // Claim the blob
                     blob.selectedByWormTrackerId = signedWormId;
 
@@ -1034,6 +1040,7 @@ bool TrackingManager::attemptImmediateSplitResolution(int signedWormId, int fram
             // Find all unassigned blobs that this worm is participating in
             struct BlobWithDistance {
                 SharedBlob* blob;
+                bool occupiedBySingle;
                 double distance;
             };
             QList<BlobWithDistance> availableBlobs;
@@ -1059,14 +1066,17 @@ bool TrackingManager::attemptImmediateSplitResolution(int signedWormId, int fram
 
                     BlobWithDistance bwd;
                     bwd.blob = &blob;
+                    bwd.occupiedBySingle = isBlobOccupiedByOtherSingleWorm(signedWormId, frameNumber, blob.currentBoundingBox);
                     bwd.distance = distSq;
                     availableBlobs.append(bwd);
                 }
             }
 
-            // Sort blobs by distance (closest first)
+            // Sort blobs: prefer blobs not already owned by another TrackingSingle worm, then closest
             std::sort(availableBlobs.begin(), availableBlobs.end(),
                      [](const BlobWithDistance& a, const BlobWithDistance& b) {
+                         if (a.occupiedBySingle != b.occupiedBySingle)
+                             return !a.occupiedBySingle;
                          return a.distance < b.distance;
                      });
 
@@ -1183,6 +1193,19 @@ double TrackingManager::calculateIoU(const QRectF& r1, const QRectF& r2) const {
     if (intersectionArea <= 0) return 0.0;
     double unionArea = (r1.width() * r1.height()) + (r2.width() * r2.height()) - intersectionArea;
     return unionArea > 0 ? (intersectionArea / unionArea) : 0.0;
+}
+
+bool TrackingManager::isBlobOccupiedByOtherSingleWorm(int signedWormId, int frameNumber, const QRectF& bbox) const {
+    const auto frameIt = m_singleWormBlobsByFrame.constFind(frameNumber);
+    if (frameIt == m_singleWormBlobsByFrame.constEnd()) return false;
+    const int myConceptualId = qAbs(signedWormId);
+    for (auto it = frameIt->constBegin(); it != frameIt->constEnd(); ++it) {
+        if (qAbs(it.key()) == myConceptualId) continue;
+        if (calculateIoU(bbox, it.value()) > SHARED_BLOB_IOU_THRESHOLD) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void TrackingManager::launchWormTrackers() {

@@ -203,7 +203,17 @@ private:
     bool updateTrackingState(const Tracking::DetectedBlob& blobForAnchor, const Tracking::DetectedBlob& blobToReport,
                             const QList<Tracking::DetectedBlob>& splitCandidates, Tracking::TrackerState nextState,
                             const FrameProcessingContext& context, const cv::Size& frameSize, QRectF& currentSearchWindow);
-    bool isBlobTouchingBoundary(const Tracking::DetectedBlob& blob, const QRectF& roi);
+    bool isBlobTouchingBoundary(const Tracking::DetectedBlob& blob, const QRectF& roi, const cv::Size& frameSize) const;
+    enum VideoEdgeFlag : uint8_t {
+        EdgeNone   = 0,
+        EdgeLeft   = 1 << 0,
+        EdgeRight  = 1 << 1,
+        EdgeTop    = 1 << 2,
+        EdgeBottom = 1 << 3
+    };
+    uint8_t videoEdgesTouched(const QRectF& bbox, const cv::Size& frameSize, double marginPx = 2.0) const;
+    static double bboxGapDistance(const QRectF& a, const QRectF& b);
+    void filterBlobsForVideoBoundaryState(QList<Tracking::DetectedBlob>& blobs, const cv::Size& frameSize);
 
     // Helper functions
     FrameProcessingContext initializeFrameProcessing(const cv::Mat& frame, int sequenceIndex, const QRectF& searchRoi);
@@ -258,6 +268,17 @@ private:
     int    m_baselineAreaSamples = 0;
     double m_peakMergedArea = 0.0;
     double m_peakMergedHullArea = 0.0;
+
+    // Video-boundary exit/reentry state: remembers where a worm left the field of view
+    // so it stays Lost rather than jumping onto another worm, while re-acquiring if it
+    // re-enters along the same video border near the exit point.
+    uint8_t     m_lastBlobVideoEdges = EdgeNone;
+    bool        m_exitedAtVideoBorder = false;
+    cv::Point2f m_videoBorderExitPoint{0.f, 0.f};
+    uint8_t     m_videoBorderExitEdges = EdgeNone;
+    // Bounding boxes of interior/exiting border blobs ignored on the previous Lost frame,
+    // so an interior worm shrinking as it exits cannot be mistaken for a new re-entry.
+    QList<QRectF> m_ignoredBorderBlobs;
 };
 
 #endif // WORMTRACKER_H

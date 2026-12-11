@@ -45,6 +45,6 @@ with tempfile.TemporaryDirectory(prefix='yawt-repeatability-test-') as temp:
     link_args.append(support)
     link_args[link_args.index('-o') + 1] = binary
     subprocess.run(link_args, cwd=build, check=True)
-    environment = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+    environment = dict(os.environ, QT_QPA_PLATFORM="offscreen", YAWT_REPO_ROOT=str(root))
     timeout_s = 600 if '--run' in extra_args else 120
     subprocess.run([binary, *extra_args], check=True, env=environment, timeout=timeout_s)

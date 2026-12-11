@@ -278,6 +278,114 @@ void testLowContrastSeparationDoesNotLatch()
             "followed lower worm cleanly after split");
 }
 
+// Scenario 5: Video-boundary exit must NOT jump onto a nearby interior worm inside the
+// clamped search window, nor falsely re-acquire that second worm when it later brushes and
+// exits the same video border.
+void testBoundaryExitDoesNotJumpToNearbyWorm()
+{
+    const cv::Size sz(220, 200);
+    std::vector<cv::Mat> frames;
+    for (int f = 0; f < 28; ++f) {
+        cv::Mat img = cv::Mat::zeros(sz, CV_8UC1);
+        // Worm 1 starts inside near right edge and exits completely through x = 220 by f = 10
+        const int w1x1 = 186 + f * 4;
+        const int w1x2 = w1x1 + 22;
+        if (w1x1 < sz.width) {
+            drawWorm(img, {w1x1, 100}, {std::min(w1x2, sz.width + 10), 100}, 7);
+        }
+        // Worm 2 sits inside the clamped 80x80 ROI (x in [140, 220]), then walks out the
+        // same right edge from f = 13..27 (shrinking as it leaves).
+        const int w2x1 = (f < 13) ? 152 : (152 + (f - 13) * 5);
+        const int w2x2 = w2x1 + 22;
+        if (w2x1 < sz.width) {
+            drawWorm(img, {w2x1, 100}, {std::min(w2x2, sz.width + 10), 100}, 7);
+        }
+        frames.push_back(img);
+    }
+
+    const QRectF initWindow(197 - 40, 100 - 40, 80, 80);
+    auto log = runSingleTracker(1, frames, initWindow);
+
+    bool sawSingleBeforeExit = false;
+    bool sawLostAfterExit = false;
+    for (const auto& rec : log) {
+        if (rec.frame < 5) {
+            require(rec.state == Tracking::TrackerState::TrackingSingle,
+                    "worm 1 must track as Single before exiting right border (frame " +
+                        std::to_string(rec.frame) + ")");
+            sawSingleBeforeExit = true;
+        }
+        if (rec.frame >= 11) {
+            require(rec.state == Tracking::TrackerState::TrackingLost,
+                    "exited worm 1 must stay TrackingLost and not jump onto Worm 2 (frame " +
+                        std::to_string(rec.frame) + ", state=" + std::to_string(static_cast<int>(rec.state)) + ")");
+            sawLostAfterExit = true;
+        }
+    }
+    require(sawSingleBeforeExit, "tracked worm 1 before video-border exit");
+    require(sawLostAfterExit, "marked worm 1 TrackingLost after video-border exit");
+}
+
+// Scenario 6: Worm exits through right video border, stays off-screen while an unrelated
+// interior worm sits inside the clamped ROI, then re-enters tip-first near its remembered
+// exit point. Must stay Lost off-screen, re-acquire cleanly as TrackingSingle (never false-
+// merging as its visible area grows back to full size), and follow the re-entered worm.
+void testBoundaryExitAndReentryAtSameEdge()
+{
+    const cv::Size sz(220, 200);
+    std::vector<cv::Mat> frames;
+    for (int f = 0; f < 34; ++f) {
+        cv::Mat img = cv::Mat::zeros(sz, CV_8UC1);
+        // Unrelated Worm 2 inside the clamped search window (x in [140, 220]) the whole time
+        const int w2y = 132 - std::min(f, 10);
+        drawWorm(img, {150, w2y}, {172, w2y}, 7);
+
+        // Worm 1 exits right border during f = 0..10, stays off-screen f = 11..19,
+        // and re-enters tip-first at y = 104 during f = 20..33.
+        if (f <= 10) {
+            const int x1 = 184 + f * 4;
+            if (x1 < sz.width) {
+                drawWorm(img, {x1, 100}, {x1 + 22, 100}, 7);
+            }
+        } else if (f >= 20) {
+            const int x1 = 216 - (f - 20) * 4;
+            drawWorm(img, {x1, 104}, {x1 + 22, 104}, 7);
+        }
+        frames.push_back(img);
+    }
+
+    const QRectF initWindow(195 - 40, 100 - 40, 80, 80);
+    auto log = runSingleTracker(1, frames, initWindow);
+
+    bool sawLostOffscreen = false;
+    bool reacquiredSingle = false;
+    for (const auto& rec : log) {
+        require(rec.state != Tracking::TrackerState::TrackingMerged,
+                "re-entering single worm must not falsely trigger TrackingMerged (frame " +
+                    std::to_string(rec.frame) + ")");
+        if (rec.frame >= 11 && rec.frame <= 19) {
+            require(rec.state == Tracking::TrackerState::TrackingLost,
+                    "worm 1 must stay TrackingLost while off-screen (frame " +
+                        std::to_string(rec.frame) + ")");
+            sawLostOffscreen = true;
+        }
+        if (rec.frame >= 24) {
+            require(rec.state == Tracking::TrackerState::TrackingSingle,
+                    "worm 1 must re-acquire as TrackingSingle after re-entering (frame " +
+                        std::to_string(rec.frame) + ")");
+            require(rec.primary.isValid && std::abs(rec.primary.centroid.y() - 104.0) < 6.0,
+                    "re-acquired worm 1 must track the re-entering worm at y=104 (got y=" +
+                        std::to_string(rec.primary.centroid.y()) + " at frame " +
+                        std::to_string(rec.frame) + ")");
+            reacquiredSingle = true;
+        }
+    }
+    require(sawLostOffscreen, "marked worm 1 TrackingLost while off-screen");
+    require(reacquiredSingle, "cleanly re-acquired worm 1 upon re-entry");
+    require(!log.empty() && log.back().primary.isValid && log.back().primary.centroid.x() < 185.0,
+            "followed re-entered worm back into the interior");
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -288,6 +396,8 @@ int main(int argc, char** argv)
         testSingleWormCoilDoesNotSplit();
         testMergedClusterIgnoresPasserby();
         testLowContrastSeparationDoesNotLatch();
+        testBoundaryExitDoesNotJumpToNearbyWorm();
+        testBoundaryExitAndReentryAtSameEdge();
     } catch (const std::exception& ex) {
         std::cerr << ex.what() << std::endl;
         return 1;
