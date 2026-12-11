@@ -1,4 +1,4 @@
-[![Release Binaries](https://github.com/adwolfe/yawt/actions/workflows/release.yml/badge.svg?branch=main)](https://github.com/adwolfe/yawt/actions/workflows/release.yml)
+[![Release Binaries](https://github.com/adwolfe/yawt/actions/workflows/release.yml/badge.svg?branch=main)](https://github.com/adwolfe/yawt/actions/workflows/release.yml) [![Build & Test](https://github.com/adwolfe/yawt/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/adwolfe/yawt/actions/workflows/ci.yml)
 
 ## YET ANOTHER WORM TRACKER
 
