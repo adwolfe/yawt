@@ -5,9 +5,14 @@ ItemTypeFilterProxyModel::ItemTypeFilterProxyModel(QObject *parent)
     : QSortFilterProxyModel(parent) {}
 
 void ItemTypeFilterProxyModel::setAllowedTypes(const QSet<TableItems::ItemType>& types) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
     beginFilterChange();
     m_allowedTypes = types;
     endFilterChange();
+#else
+    m_allowedTypes = types;
+    invalidateFilter();
+#endif
 }
 
 bool ItemTypeFilterProxyModel::filterAcceptsRow(int source_row, const QModelIndex& source_parent) const {
