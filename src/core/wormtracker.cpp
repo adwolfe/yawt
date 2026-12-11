@@ -21,6 +21,14 @@ const int MAX_EXPANSION_ITERATIONS_BOUNDARY = 5;  // Increased from 3 for more c
 const double BOUNDARY_ROI_EXPANSION_FACTOR = 1.4; // Increased from 1.25 for larger expansion steps
 const double MERGE_CONFIRM_RELATIVE_AREA_FACTOR = 1.3; // For confirming merge after expansion
 const double MERGE_CONFIRM_ABSOLUTE_AREA_FACTOR = 1.3; // For confirming merge against max typical area
+// Split recovery thresholds while in TrackingMerged:
+// If the tracked blob shrinks back to <= 1.25x this worm's single-worm baseline area
+// (or drops below 0.72x the peak area seen during this merge episode while near single-worm size),
+// probe for a separated partner blob so TrackingMerged cannot latch onto a single worm forever.
+const double MERGE_RETURN_TO_SINGLE_AREA_FACTOR = 1.25;
+const double MERGE_PEAK_AREA_DROP_FACTOR = 0.72;
+const double MERGE_PEAK_NEAR_SINGLE_FACTOR = 1.35;
+const double SPLIT_PARTNER_MAX_DIST_ROI_MULT = 2.0;
 
 
 WormTracker::WormTracker(int wormId,
@@ -73,6 +81,15 @@ void WormTracker::startTracking() {
     m_currentState = Tracking::TrackerState::TrackingSingle; // Initial state when tracking starts
     m_lastPrimaryBlob.isValid = false; // Reset for a new tracking session
     m_lastFullBlob.isValid = false;    // Reset for a new tracking session
+    m_baselineSingleWormArea = 0.0;
+    m_baselineAreaSamples = 0;
+    m_peakMergedArea = 0.0;
+    m_peakMergedHullArea = 0.0;
+    m_lastBlobVideoEdges = EdgeNone;
+    m_exitedAtVideoBorder = false;
+    m_videoBorderExitPoint = cv::Point2f(0.f, 0.f);
+    m_videoBorderExitEdges = EdgeNone;
+    m_ignoredBorderBlobs.clear();
     m_sequenceIndex = 0; // Reset frame counter for new tracking session
 
     // Start tracking debug removed
@@ -253,6 +270,11 @@ bool WormTracker::processFrame(bool asMerged, const cv::Mat& frame, int sequence
     // 1. Initialize processing context
     FrameProcessingContext context = initializeFrameProcessing(frame, sequenceIndex, currentSearchWindow);
 
+    // Guard video-boundary exits and re-entries so an off-screen worm cannot jump onto
+    // an unrelated nearby worm inside the clamped search window.
+    filterBlobsForVideoBoundaryState(context.blobsInFixedRoi, frame.size());
+    context.plausibleBlobsInFixedRoi = context.blobsInFixedRoi.count();
+
     // 2. Process based on blob count
     if (context.plausibleBlobsInFixedRoi == 0) {
         return handleLostTracking(context, currentSearchWindow);
@@ -268,8 +290,22 @@ bool WormTracker::handleLostTracking(const FrameProcessingContext& context, QRec
 {
     // No debug needed for common case of no blobs found
 
+    // Remember the video border exit point if the worm was touching the frame edge right before disappearing.
+    if (!m_exitedAtVideoBorder && m_lastPrimaryBlob.isValid && m_lastBlobVideoEdges != EdgeNone) {
+        m_exitedAtVideoBorder = true;
+        m_videoBorderExitPoint = m_lastKnownPosition;
+        m_videoBorderExitEdges = m_lastBlobVideoEdges;
+        TRACKING_DEBUG().noquote() << getDebugLabel("handleLostTracking")
+                                   << "Worm exited video boundary at"
+                                   << m_videoBorderExitPoint.x << "," << m_videoBorderExitPoint.y
+                                   << "edges:" << static_cast<int>(m_videoBorderExitEdges);
+    }
+
     m_lastPrimaryBlob.isValid = false;
     m_lastFullBlob.isValid = false;
+    m_lastBlobVideoEdges = EdgeNone;
+    m_peakMergedArea = 0.0;
+    m_peakMergedHullArea = 0.0;
 
     if (m_currentState != Tracking::TrackerState::TrackingLost &&
         m_currentState != Tracking::TrackerState::PausedForSplit) {
@@ -299,10 +335,146 @@ bool WormTracker::handleLostTracking(const FrameProcessingContext& context, QRec
     return false;
 }
 
-// Check if blob is touching boundary
-bool WormTracker::isBlobTouchingBoundary(const Tracking::DetectedBlob& blob, const QRectF& roi)
+// Check if blob touches an *interior* edge of the search window (ignoring edges flush with the video border,
+// since expanding past the video frame can never uncover more of the worm).
+bool WormTracker::isBlobTouchingBoundary(const Tracking::DetectedBlob& blob,
+                                         const QRectF& roi,
+                                         const cv::Size& frameSize) const
 {
-    return blob.touchesSearchWindow || !roi.contains(blob.boundingBox);
+    const QRectF& b = blob.boundingBox;
+    constexpr double kTol = 1.5;
+    const bool leftInterior   = (roi.left() > kTol) && (b.left() <= roi.left() + kTol);
+    const bool topInterior    = (roi.top() > kTol) && (b.top() <= roi.top() + kTol);
+    const bool rightInterior  = (roi.right() < frameSize.width - kTol) && (b.right() >= roi.right() - kTol);
+    const bool bottomInterior = (roi.bottom() < frameSize.height - kTol) && (b.bottom() >= roi.bottom() - kTol);
+    return leftInterior || topInterior || rightInterior || bottomInterior;
+}
+
+uint8_t WormTracker::videoEdgesTouched(const QRectF& bbox, const cv::Size& frameSize, double marginPx) const
+{
+    if (frameSize.width <= 0 || frameSize.height <= 0 || !bbox.isValid()) return EdgeNone;
+    uint8_t edges = EdgeNone;
+    if (bbox.left() <= marginPx) edges |= EdgeLeft;
+    if (bbox.top() <= marginPx) edges |= EdgeTop;
+    if (bbox.right() >= frameSize.width - marginPx) edges |= EdgeRight;
+    if (bbox.bottom() >= frameSize.height - marginPx) edges |= EdgeBottom;
+    return edges;
+}
+
+double WormTracker::bboxGapDistance(const QRectF& a, const QRectF& b)
+{
+    double dx = 0.0;
+    if (a.right() < b.left()) dx = b.left() - a.right();
+    else if (b.right() < a.left()) dx = a.left() - b.right();
+
+    double dy = 0.0;
+    if (a.bottom() < b.top()) dy = b.top() - a.bottom();
+    else if (b.bottom() < a.top()) dy = a.top() - b.bottom();
+
+    return std::sqrt(dx * dx + dy * dy);
+}
+
+void WormTracker::filterBlobsForVideoBoundaryState(QList<Tracking::DetectedBlob>& blobs,
+                                                   const cv::Size& frameSize)
+{
+    if (blobs.isEmpty()) {
+        if (m_exitedAtVideoBorder) {
+            m_ignoredBorderBlobs.clear();
+        }
+        return;
+    }
+
+    // 1. Worm previously exited through a video border: only allow re-entry along the same
+    //    video border near the remembered exit point. Interior worms (including interior worms
+    //    that later move onto the border and shrink as they exit) are tracked in
+    //    m_ignoredBorderBlobs and ignored.
+    if (m_exitedAtVideoBorder) {
+        const double maxReentryDist = std::max(25.0, static_cast<double>(m_searchWindowEdge) * 0.75);
+        const QPointF exitPt(m_videoBorderExitPoint.x, m_videoBorderExitPoint.y);
+        QList<Tracking::DetectedBlob> reentryBlobs;
+        QList<QRectF> nextIgnored;
+        for (const auto& b : blobs) {
+            if (!b.isValid) continue;
+
+            // If this blob continues an already-ignored interior or border worm from the
+            // previous frame, keep ignoring it even if it touches the border or shrinks while exiting.
+            bool continuesIgnored = false;
+            for (const QRectF& prevIgnored : m_ignoredBorderBlobs) {
+                if (bboxGapDistance(prevIgnored, b.boundingBox) <= 10.0) {
+                    continuesIgnored = true;
+                    break;
+                }
+            }
+            if (continuesIgnored) {
+                nextIgnored.append(b.boundingBox);
+                continue;
+            }
+
+            const uint8_t edges = videoEdgesTouched(b.boundingBox, frameSize, 4.0);
+            if ((edges & m_videoBorderExitEdges) == 0) {
+                // Interior worm inside the search window: remember it so if it later moves onto
+                // the exit border and leaves, it won't be mistaken for a fresh re-entry.
+                nextIgnored.append(b.boundingBox);
+                continue;
+            }
+
+            // A worm truly re-entering from outside the FOV enters tip-first with partial body area;
+            // reject full-size worms that merely brush the video border while already inside.
+            if (m_baselineSingleWormArea > 0.0 && b.area > m_baselineSingleWormArea * 0.75) {
+                nextIgnored.append(b.boundingBox);
+                continue;
+            }
+
+            // Measure distance from exit point to candidate bounding box
+            const QRectF exitBox(exitPt.x(), exitPt.y(), 0.0, 0.0);
+            if (bboxGapDistance(exitBox, b.boundingBox) <= maxReentryDist) {
+                reentryBlobs.append(b);
+            } else {
+                nextIgnored.append(b.boundingBox);
+            }
+        }
+        blobs = std::move(reentryBlobs);
+        if (!blobs.isEmpty()) {
+            TRACKING_DEBUG().noquote() << getDebugLabel("filterBlobsForVideoBoundaryState")
+                                       << "Worm re-entered video boundary near exit point"
+                                       << m_videoBorderExitPoint.x << "," << m_videoBorderExitPoint.y;
+            m_exitedAtVideoBorder = false;
+            m_videoBorderExitEdges = EdgeNone;
+            m_ignoredBorderBlobs.clear();
+            m_skipMergeDetectionNextFrame = true;
+        } else {
+            m_ignoredBorderBlobs = std::move(nextIgnored);
+        }
+        return;
+    }
+
+    // 2. Worm was touching the video border on the previous frame: reject far-away interior blobs
+    //    so that when the worm slips off-screen (dropping below minBlobArea), the tracker enters
+    //    TrackingLost and remembers the exit point instead of jumping onto another worm.
+    if (m_lastPrimaryBlob.isValid && m_lastBlobVideoEdges != EdgeNone) {
+        const double maxEdgeBboxGap = std::max(14.0, static_cast<double>(m_searchWindowEdge) * 0.28);
+        const double maxEdgeCentroidDist = std::max(20.0, static_cast<double>(m_searchWindowEdge) * 0.40);
+        const double maxEdgeCentroidDistSq = maxEdgeCentroidDist * maxEdgeCentroidDist;
+        const QPointF lastPos(m_lastKnownPosition.x, m_lastKnownPosition.y);
+
+        QList<Tracking::DetectedBlob> continuousBlobs;
+        QList<QRectF> rejectedBoxes;
+        for (const auto& b : blobs) {
+            if (!b.isValid) continue;
+            const double gap = bboxGapDistance(m_lastPrimaryBlob.boundingBox, b.boundingBox);
+            const double cDistSq = Tracking::sqDistance(lastPos, b.centroid);
+            if (gap <= maxEdgeBboxGap || cDistSq <= maxEdgeCentroidDistSq) {
+                continuousBlobs.append(b);
+            } else {
+                rejectedBoxes.append(b.boundingBox);
+            }
+        }
+        if (continuousBlobs.isEmpty()) {
+            // Seed ignored blobs for the Lost state that handleLostTracking() is about to enter.
+            m_ignoredBorderBlobs = std::move(rejectedBoxes);
+        }
+        blobs = std::move(continuousBlobs);
+    }
 }
 
 // Handle a single blob case
@@ -314,7 +486,7 @@ bool WormTracker::handleSingleBlobCase(bool asMerged, const Tracking::DetectedBl
 
     // Debug removed - found single blob
 
-    bool touchesBoundary = isBlobTouchingBoundary(blob, context.searchWindowUsedForThisFrame);
+    bool touchesBoundary = isBlobTouchingBoundary(blob, context.searchWindowUsedForThisFrame, frame.size());
 
     if (!touchesBoundary) {
         return handleNonBoundaryBlob(asMerged, blob, context, frame, currentSearchWindow);
@@ -329,78 +501,92 @@ bool WormTracker::handleNonBoundaryBlob(bool asMerged, const Tracking::DetectedB
 {
     TRACKING_DEBUG().noquote() << getDebugLabel("handleNonBoundaryBlob") << "handleNonBoundaryBlob - CALLED asMerged:" << asMerged << "area:" << blob.area;
 
-    // Check for split by area reduction
-    bool isSplit = detectSplitByAreaReduction(blob);
+    // Split detection only applies while in TrackingMerged (a single worm cannot split from itself).
+    if (asMerged) {
+        const bool sharpSplit = detectSplitByAreaReduction(blob);
+        const bool baselineOrPeakDrop = !sharpSplit && isMergedAreaBackToSingle(blob);
 
-    if (isSplit) {
-        // qDebug().noquote() << getDebugLabel("handleNonBoundaryBlob") << "Potential split detected. Expanding to look for other fragments...";
+        if (sharpSplit || baselineOrPeakDrop) {
+            // Proactively expand ROI to look for the separated partner, even though this blob doesn't touch the boundary
+            QRectF expandedRoi = context.searchWindowUsedForThisFrame;
 
-        // Proactively expand ROI to look for other fragments, even though this blob doesn't touch the boundary
-        QRectF expandedRoi = context.searchWindowUsedForThisFrame;
+            for (int i = 0; i < MAX_EXPANSION_ITERATIONS_BOUNDARY; ++i) {
+                qreal newWidth = expandedRoi.width() * BOUNDARY_ROI_EXPANSION_FACTOR;
+                qreal newHeight = expandedRoi.height() * BOUNDARY_ROI_EXPANSION_FACTOR;
+                expandedRoi.setSize(QSizeF(newWidth, newHeight));
+                expandedRoi.moveCenter(blob.centroid);
 
-        // Apply expansion similar to expandBlobTouchingBoundary
-        for (int i = 0; i < MAX_EXPANSION_ITERATIONS_BOUNDARY; ++i) {
-            qreal newWidth = expandedRoi.width() * BOUNDARY_ROI_EXPANSION_FACTOR;
-            qreal newHeight = expandedRoi.height() * BOUNDARY_ROI_EXPANSION_FACTOR;
-            expandedRoi.setSize(QSizeF(newWidth, newHeight));
-            expandedRoi.moveCenter(blob.centroid);
+                expandedRoi.setX(qMax(0.0, expandedRoi.x()));
+                expandedRoi.setY(qMax(0.0, expandedRoi.y()));
+                if (expandedRoi.right() > frame.cols) expandedRoi.setRight(frame.cols);
+                if (expandedRoi.bottom() > frame.rows) expandedRoi.setBottom(frame.rows);
+                expandedRoi.setWidth(qMin(expandedRoi.width(), static_cast<qreal>(frame.cols)));
+                expandedRoi.setHeight(qMin(expandedRoi.height(), static_cast<qreal>(frame.rows)));
+            }
 
-            // Ensure ROI stays within frame bounds
-            expandedRoi.setX(qMax(0.0, expandedRoi.x()));
-            expandedRoi.setY(qMax(0.0, expandedRoi.y()));
-            if (expandedRoi.right() > frame.cols) expandedRoi.setRight(frame.cols);
-            if (expandedRoi.bottom() > frame.rows) expandedRoi.setBottom(frame.rows);
-            expandedRoi.setWidth(qMin(expandedRoi.width(), static_cast<qreal>(frame.cols)));
-            expandedRoi.setHeight(qMin(expandedRoi.height(), static_cast<qreal>(frame.rows)));
+            QList<Tracking::DetectedBlob> splitCandidates;
+            QList<Tracking::DetectedBlob> blobsInExpandedRoi = findPlausibleBlobsInRoi(frame, expandedRoi);
 
-            // qDebug().noquote() << getDebugLabel("handleNonBoundaryBlob") << "Expanded ROI: " << expandedRoi;
-        }
+            double minSplitBlobArea = m_minBlobArea * 0.5;
+            for (const auto& b : blobsInExpandedRoi) {
+                if (b.isValid && b.area >= minSplitBlobArea) {
+                    splitCandidates.append(b);
+                }
+            }
 
-        // Look for all blobs in the expanded area
-        QList<Tracking::DetectedBlob> splitCandidates;
-        QList<Tracking::DetectedBlob> blobsInExpandedRoi = findPlausibleBlobsInRoi(frame, expandedRoi);
+            if (sharpSplit) {
+                // If only one blob exists in the expanded region and it is still noticeably larger
+                // than a single worm, the merged worms likely coiled/overlapped tighter rather than
+                // separating — stay TrackingMerged until two distinct blobs actually appear.
+                const bool stillMultiWormSingleBlob =
+                    (splitCandidates.size() < 2) &&
+                    (m_baselineSingleWormArea > 0.0) &&
+                    (blob.area > m_baselineSingleWormArea * MERGE_RETURN_TO_SINGLE_AREA_FACTOR);
+                if (!stillMultiWormSingleBlob) {
+                    if (splitCandidates.isEmpty()) {
+                        splitCandidates.append(blob);
+                    }
+                    return updateTrackingState(blob, blob, splitCandidates,
+                                              Tracking::TrackerState::PausedForSplit,
+                                              context, frame.size(), currentSearchWindow);
+                }
+            }
 
-        // qDebug().noquote() << getDebugLabel("handleNonBoundaryBlob") << "Found "
-        //                   << blobsInExpandedRoi.size() << " blobs in expanded ROI";
-
-        // Filter and add split candidates
-        double minSplitBlobArea = m_minBlobArea * 0.5; // Half of minimum area as threshold
-        for (const auto& b : blobsInExpandedRoi) {
-            if (b.isValid && b.area >= minSplitBlobArea) {
-                splitCandidates.append(b);
-                // qDebug().noquote() << getDebugLabel("handleNonBoundaryBlob") << "Adding split candidate: Area="
-                //                   << b.area << " BBox=" << b.boundingBox;
+            // For baseline-return / cumulative-peak recovery, only trigger a split once at least
+            // two distinct nearby blobs exist — preventing false splits when two worms are still
+            // stacked 100% body-on-body (1 blob) or when an unrelated worm is far away.
+            QList<Tracking::DetectedBlob> nearbyCandidates =
+                filterNearbySplitCandidates(splitCandidates, blob.centroid);
+            if (nearbyCandidates.size() >= 2) {
+                TRACKING_DEBUG().noquote() << getDebugLabel("handleNonBoundaryBlob")
+                                           << "Merged blob returned to single-worm size with"
+                                           << nearbyCandidates.size() << "nearby candidates — triggering split"
+                                           << "(Area:" << blob.area << "Baseline:" << m_baselineSingleWormArea
+                                           << "Peak:" << m_peakMergedArea << ")";
+                return updateTrackingState(blob, blob, nearbyCandidates,
+                                          Tracking::TrackerState::PausedForSplit,
+                                          context, frame.size(), currentSearchWindow);
             }
         }
 
-        // If we didn't find additional candidates, add the original blob
-        if (splitCandidates.isEmpty()) {
-            splitCandidates.append(blob);
-            // qDebug().noquote() << getDebugLabel("handleNonBoundaryBlob") << "No additional split candidates found, using original blob.";
-        }
-
-        return updateTrackingState(blob, blob, splitCandidates,
-                                  Tracking::TrackerState::PausedForSplit,
-                                  context, frame.size(), currentSearchWindow);
-    } else if (!asMerged) {
-        // In single mode, check for merge
-        bool confirmedMerge = detectMergeByAreaIncrease(blob);
-
-        if (confirmedMerge) {
-            TRACKING_DEBUG().noquote() << getDebugLabel("handleNonBoundaryBlob") << "handleNonBoundaryBlob - MERGE confirmed - Area:" << blob.area;
-            return updateTrackingState(blob, blob, QList<Tracking::DetectedBlob>(),
-                                      Tracking::TrackerState::TrackingMerged,
-                                      context, frame.size(), currentSearchWindow);
-        } else {
-            // Continue normal single tracking
-            return updateTrackingState(blob, blob, QList<Tracking::DetectedBlob>(),
-                                      Tracking::TrackerState::TrackingSingle,
-                                      context, frame.size(), currentSearchWindow);
-        }
-    } else {
-        // In merged mode, continue as merged
+        // Still merged (no split confirmed)
         return updateTrackingState(blob, blob, QList<Tracking::DetectedBlob>(),
                                   Tracking::TrackerState::TrackingMerged,
+                                  context, frame.size(), currentSearchWindow);
+    }
+
+    // In single mode, check for merge
+    bool confirmedMerge = detectMergeByAreaIncrease(blob);
+
+    if (confirmedMerge) {
+        TRACKING_DEBUG().noquote() << getDebugLabel("handleNonBoundaryBlob") << "handleNonBoundaryBlob - MERGE confirmed - Area:" << blob.area;
+        return updateTrackingState(blob, blob, QList<Tracking::DetectedBlob>(),
+                                  Tracking::TrackerState::TrackingMerged,
+                                  context, frame.size(), currentSearchWindow);
+    } else {
+        // Continue normal single tracking
+        return updateTrackingState(blob, blob, QList<Tracking::DetectedBlob>(),
+                                  Tracking::TrackerState::TrackingSingle,
                                   context, frame.size(), currentSearchWindow);
     }
 }
@@ -441,33 +627,44 @@ Tracking::DetectedBlob WormTracker::expandBlobTouchingBoundary(const Tracking::D
             break;
         }
 
-        // Find closest blob to original blob's centroid
+        // Prefer the expanded blob that overlaps initialBlob (largest bbox intersection)
+        // so a stray nearby worm cannot hijack boundary expansion of a large merged cluster.
+        Tracking::DetectedBlob bestOverlapBlob;
+        bestOverlapBlob.isValid = false;
+        double maxOverlapArea = 0.0;
+
         Tracking::DetectedBlob closestInExpansion;
         closestInExpansion.isValid = false;
         double minDistToOriginal = std::numeric_limits<double>::max();
 
         for (const auto& b : blobsInExpanded) {
-            if (b.isValid) {
-                double d = Tracking::sqDistance(initialBlob.centroid, b.centroid);
-                // Debug message removed - candidate blob details
-
-                if (d < minDistToOriginal) {
-                    minDistToOriginal = d;
-                    closestInExpansion = b;
-                }
+            if (!b.isValid) continue;
+            const QRectF inter = initialBlob.boundingBox.intersected(b.boundingBox);
+            const double overlapArea = (inter.width() > 0.0 && inter.height() > 0.0)
+                                           ? (inter.width() * inter.height())
+                                           : 0.0;
+            if (overlapArea > maxOverlapArea) {
+                maxOverlapArea = overlapArea;
+                bestOverlapBlob = b;
+            }
+            double d = Tracking::sqDistance(initialBlob.centroid, b.centroid);
+            if (d < minDistToOriginal) {
+                minDistToOriginal = d;
+                closestInExpansion = b;
             }
         }
 
-        expandedBlob = closestInExpansion.isValid ? closestInExpansion : blobsInExpanded.first();
+        expandedBlob = bestOverlapBlob.isValid
+                           ? bestOverlapBlob
+                           : (closestInExpansion.isValid ? closestInExpansion : blobsInExpanded.first());
 
         // Debug message removed - selected blob details
 
-        // Check if ANY blob in the expanded ROI touches the boundary
+        // Check if ANY blob in the expanded ROI touches an interior edge of expandedRoi
         bool anyBlobTouchesBoundary = false;
         for (const auto& b : blobsInExpanded) {
-            if (b.isValid && (b.touchesSearchWindow || !expandedRoi.contains(b.boundingBox))) {
+            if (b.isValid && isBlobTouchingBoundary(b, expandedRoi, frame.size())) {
                 anyBlobTouchesBoundary = true;
-                // Debug message removed - boundary touching blob details
             }
         }
 
@@ -517,73 +714,77 @@ bool WormTracker::handleBoundaryTouchingBlob(bool asMerged, const Tracking::Dete
 
     // Determine anchor: if previously tracked, find persisting part. Otherwise, anchor is the full blob.
     if (m_lastPrimaryBlob.isValid) {
-        // Debug message removed - persisting component search message
         Tracking::DetectedBlob persisted = findPersistingComponent(m_lastPrimaryBlob, blobToReport, frame.size(), context.frameNumber);
-        blobForAnchor = persisted.isValid ? persisted : blobToReport;
-        // Debug removed - component persistence validation
-
-        if (persisted.isValid) {
-            // Calculate what percentage of the full blob this represents
-            double percentOfFullArea = (persisted.area / blobToReport.area) * 100.0;
-
-            // Check if the persisting component seems unusually small
-            if (percentOfFullArea < 20.0) {
-                // Debug removed - unusually small component warning
-            }
-        }
+        // While merged, don't let a tiny shrinking rear-tail overlap sliver drag the search
+        // window far behind the moving merged cluster (which lets a passing worm hijack selection).
+        const bool persistedTooSmall =
+            asMerged && persisted.isValid &&
+            (persisted.area < m_minBlobArea || persisted.area < blobToReport.area * 0.25);
+        blobForAnchor = (persisted.isValid && !persistedTooSmall) ? persisted : blobToReport;
     } else {
         blobForAnchor = blobToReport;
-        // Debug message removed - anchor assignment info
     }
 
-    // Check for potential split by area reduction
-    // Debug message removed - split check details
+    // Split detection only applies while in TrackingMerged.
+    if (asMerged) {
+        const bool sharpSplit = detectSplitByAreaReduction(expandedBlob);
+        const bool baselineOrPeakDrop = !sharpSplit && isMergedAreaBackToSingle(expandedBlob);
 
-    bool isSplit = detectSplitByAreaReduction(expandedBlob);
-    if (isSplit) {
-        // When split is detected, include ALL blobs found in expanded ROI as candidates
-        QList<Tracking::DetectedBlob> splitCandidates;
-        QList<Tracking::DetectedBlob> blobsInExpandedRoi = findPlausibleBlobsInRoi(frame, expandedRoi);
+        if (sharpSplit || baselineOrPeakDrop) {
+            QList<Tracking::DetectedBlob> splitCandidates;
+            QList<Tracking::DetectedBlob> blobsInExpandedRoi = findPlausibleBlobsInRoi(frame, expandedRoi);
 
-        // Filter out blobs that are too small
-        double minSplitBlobArea = m_minBlobArea * 0.5; // Half of minimum area as threshold
-        for (const auto& b : blobsInExpandedRoi) {
-            if (b.isValid && b.area >= minSplitBlobArea) {
-                splitCandidates.append(b);
-                // Debug message removed - split candidate details
+            double minSplitBlobArea = m_minBlobArea * 0.5;
+            for (const auto& b : blobsInExpandedRoi) {
+                if (b.isValid && b.area >= minSplitBlobArea) {
+                    splitCandidates.append(b);
+                }
+            }
+
+            if (sharpSplit) {
+                const bool stillMultiWormSingleBlob =
+                    (splitCandidates.size() < 2) &&
+                    (m_baselineSingleWormArea > 0.0) &&
+                    (expandedBlob.area > m_baselineSingleWormArea * MERGE_RETURN_TO_SINGLE_AREA_FACTOR);
+                if (!stillMultiWormSingleBlob) {
+                    TRACKING_DEBUG().noquote() << getDebugLabel("handleBoundaryTouchingBlob")
+                                               << "handleBoundaryTouchingBlob - SPLIT detected with"
+                                               << splitCandidates.size() << "candidates";
+                    return updateTrackingState(blobForAnchor, blobToReport, splitCandidates,
+                                             Tracking::TrackerState::PausedForSplit, context, frame.size(), currentSearchWindow);
+                }
+            }
+
+            QList<Tracking::DetectedBlob> nearbyCandidates =
+                filterNearbySplitCandidates(splitCandidates, expandedBlob.centroid);
+            if (nearbyCandidates.size() >= 2) {
+                TRACKING_DEBUG().noquote() << getDebugLabel("handleBoundaryTouchingBlob")
+                                           << "Boundary merged blob returned to single-worm size with"
+                                           << nearbyCandidates.size() << "nearby candidates — triggering split"
+                                           << "(Area:" << expandedBlob.area << "Baseline:" << m_baselineSingleWormArea
+                                           << "Peak:" << m_peakMergedArea << ")";
+                return updateTrackingState(blobForAnchor, blobToReport, nearbyCandidates,
+                                         Tracking::TrackerState::PausedForSplit, context, frame.size(), currentSearchWindow);
             }
         }
 
-        TRACKING_DEBUG().noquote() << getDebugLabel("handleBoundaryTouchingBlob") << "handleBoundaryTouchingBlob - SPLIT detected with " << splitCandidates.size() << " candidates";
-        // for (int i = 0; i < splitCandidates.size(); ++i) {
-        //     const auto& candidate = splitCandidates[i];
-        //     qDebug().noquote() << getDebugLabel("handleBoundaryTouchingBlob")
-        //                       << "Split candidate" << i << "Area:" << candidate.area
-        //                       << "Centroid:" << candidate.centroid.x() << "," << candidate.centroid.y();
-        // }
-        return updateTrackingState(blobForAnchor, blobToReport, splitCandidates,
-                                 Tracking::TrackerState::PausedForSplit, context, frame.size(), currentSearchWindow);
-    }
-
-    // Check for merge if in single mode
-    if (!asMerged) {
-        bool confirmedMerge = detectMergeByAreaIncrease(blobToReport);
-
-        if (confirmedMerge) {
-            TRACKING_DEBUG().noquote() << getDebugLabel("handleBoundaryTouchingBlob") << "handleBoundaryTouchingBlob - MERGE confirmed - Area:" << blobToReport.area;
-            return updateTrackingState(blobForAnchor, blobToReport, QList<Tracking::DetectedBlob>(),
-                                     Tracking::TrackerState::TrackingMerged, context, frame.size(), currentSearchWindow);
-        } else {
-            // Debug message removed - no merge case details
-            // If it wasn't a merge, it's a single worm. Anchor and report should ideally be the same.
-            blobForAnchor = blobToReport;
-            return updateTrackingState(blobForAnchor, blobToReport, QList<Tracking::DetectedBlob>(),
-                                     Tracking::TrackerState::TrackingSingle, context, frame.size(), currentSearchWindow);
-        }
-    } else {
         // In merged mode, continue as merged
         return updateTrackingState(blobForAnchor, blobToReport, QList<Tracking::DetectedBlob>(),
                                  Tracking::TrackerState::TrackingMerged, context, frame.size(), currentSearchWindow);
+    }
+
+    // Check for merge if in single mode
+    bool confirmedMerge = detectMergeByAreaIncrease(blobToReport);
+
+    if (confirmedMerge) {
+        TRACKING_DEBUG().noquote() << getDebugLabel("handleBoundaryTouchingBlob") << "handleBoundaryTouchingBlob - MERGE confirmed - Area:" << blobToReport.area;
+        return updateTrackingState(blobForAnchor, blobToReport, QList<Tracking::DetectedBlob>(),
+                                 Tracking::TrackerState::TrackingMerged, context, frame.size(), currentSearchWindow);
+    } else {
+        // If it wasn't a merge, it's a single worm. Anchor and report should ideally be the same.
+        blobForAnchor = blobToReport;
+        return updateTrackingState(blobForAnchor, blobToReport, QList<Tracking::DetectedBlob>(),
+                                 Tracking::TrackerState::TrackingSingle, context, frame.size(), currentSearchWindow);
     }
 }
 
@@ -597,10 +798,10 @@ bool WormTracker::handleMultipleBlobsCase(bool asMerged, const QList<Tracking::D
         // For merged mode, multiple blobs might indicate a split
         // Multiple blobs debug removed
         
-        // If any blob touches the ROI boundary, expand to capture the full merged entity.
+        // If any blob touches an interior ROI boundary, expand to capture the full merged entity.
         bool anyBlobTouchesBoundary = false;
         for (const auto& blob : blobs) {
-            if (isBlobTouchingBoundary(blob, context.searchWindowUsedForThisFrame)) {
+            if (isBlobTouchingBoundary(blob, context.searchWindowUsedForThisFrame, frame.size())) {
                 anyBlobTouchesBoundary = true;
                 break;
             }
@@ -618,8 +819,9 @@ bool WormTracker::handleMultipleBlobsCase(bool asMerged, const QList<Tracking::D
             return handleLostTracking(context, currentSearchWindow);
         }
 
-        // Check if this is a split
-        bool isSplit = detectSplitByAreaReduction(bestCandidate);
+        // Check if this is a split: multiple distinct blobs are already inside the fixed search
+        // window, so trigger split if area dropped sharply OR returned to single-worm size / dropped from merge peak.
+        bool isSplit = detectSplitByAreaReduction(bestCandidate) || isMergedAreaBackToSingle(bestCandidate);
 
         if (isSplit) {
             // Report all blobs as split candidates
@@ -649,7 +851,7 @@ bool WormTracker::handleMultipleBlobsCase(bool asMerged, const QList<Tracking::D
             return handleLostTracking(context, currentSearchWindow);
         }
 
-        bool touchesBoundary = isBlobTouchingBoundary(searchCandidate, context.searchWindowUsedForThisFrame);
+        bool touchesBoundary = isBlobTouchingBoundary(searchCandidate, context.searchWindowUsedForThisFrame, frame.size());
 
         if (!touchesBoundary) {
             // Non-boundary case: still allow merge detection based on area jump
@@ -695,6 +897,28 @@ Tracking::DetectedBlob WormTracker::selectBestBlobCandidate(const QList<Tracking
     // Default to largest blob (blobs are already sorted by area in findPlausibleBlobsInRoi)
     Tracking::DetectedBlob bestCandidate = blobs.first();
 
+    // While TrackingMerged, prefer the candidate that actually overlaps m_lastFullBlob
+    // (preventing a nearby passerby worm from stealing focus if the anchor drifted).
+    if (m_currentState == Tracking::TrackerState::TrackingMerged && m_lastFullBlob.isValid) {
+        double bestOverlapArea = 0.0;
+        Tracking::DetectedBlob overlappingBlob;
+        overlappingBlob.isValid = false;
+        for (const Tracking::DetectedBlob& currentBlob : blobs) {
+            if (!currentBlob.isValid) continue;
+            const QRectF inter = m_lastFullBlob.boundingBox.intersected(currentBlob.boundingBox);
+            const double overlapArea = (inter.width() > 0.0 && inter.height() > 0.0)
+                                           ? (inter.width() * inter.height())
+                                           : 0.0;
+            if (overlapArea > bestOverlapArea) {
+                bestOverlapArea = overlapArea;
+                overlappingBlob = currentBlob;
+            }
+        }
+        if (overlappingBlob.isValid) {
+            return overlappingBlob;
+        }
+    }
+
     // If we have previous tracking info, refine selection
     if (m_lastPrimaryBlob.isValid) {
         double minSqDist = std::numeric_limits<double>::max();
@@ -724,8 +948,8 @@ bool WormTracker::detectSplitByAreaReduction(const Tracking::DetectedBlob& curre
 {
     TRACKING_DEBUG().noquote() << getDebugLabel("detectSplitByAreaReduction") << "detectSplitByAreaReduction - CALLED with currentArea:" << currentBlob.area;
 
-    if (!m_lastFullBlob.isValid) {
-        TRACKING_DEBUG().noquote() << getDebugLabel("detectSplitByAreaReduction") << "detectSplitByAreaReduction - No lastFullBlob, returning false";
+    if (!m_lastFullBlob.isValid || m_lastFullBlob.area <= 0.0 || m_lastFullBlob.convexHullArea <= 0.0) {
+        TRACKING_DEBUG().noquote() << getDebugLabel("detectSplitByAreaReduction") << "detectSplitByAreaReduction - No valid lastFullBlob area/hull, returning false";
         return false;
     }
 
@@ -747,10 +971,99 @@ bool WormTracker::detectSplitByAreaReduction(const Tracking::DetectedBlob& curre
     return isSplit;
 }
 
+bool WormTracker::isMergedAreaBackToSingle(const Tracking::DetectedBlob& currentBlob) const
+{
+    if (!currentBlob.isValid || currentBlob.area <= 0.0) {
+        return false;
+    }
+
+    // 1. Blob area has returned to this worm's single-worm baseline (catches low-area body-on-body
+    //    overlaps where merged area never exceeded ~1.2x and thus couldn't drop >20% in one frame).
+    if (m_baselineSingleWormArea > 0.0 &&
+        currentBlob.area <= m_baselineSingleWormArea * MERGE_RETURN_TO_SINGLE_AREA_FACTOR) {
+        return true;
+    }
+
+    // 2. Cumulative area drop from the peak area seen during this merge episode (catches gradual
+    //    multi-frame peel-apart or splits where the remaining worm straightened and kept its hull
+    //    large), guarded so two worms simply coiling tightly on top of each other don't false-split.
+    if (m_peakMergedArea > 0.0 &&
+        currentBlob.area < m_peakMergedArea * MERGE_PEAK_AREA_DROP_FACTOR &&
+        (m_baselineSingleWormArea <= 0.0 ||
+         currentBlob.area <= m_baselineSingleWormArea * MERGE_PEAK_NEAR_SINGLE_FACTOR)) {
+        return true;
+    }
+
+    return false;
+}
+
+QList<Tracking::DetectedBlob> WormTracker::filterNearbySplitCandidates(
+    const QList<Tracking::DetectedBlob>& candidates,
+    const QPointF& anchorCenter) const
+{
+    const double maxDist = std::max(20.0, static_cast<double>(m_searchWindowEdge) * SPLIT_PARTNER_MAX_DIST_ROI_MULT);
+    const double maxDistSq = maxDist * maxDist;
+
+    QList<Tracking::DetectedBlob> nearby;
+    for (const auto& b : candidates) {
+        if (!b.isValid) continue;
+        if (Tracking::sqDistance(anchorCenter, b.centroid) <= maxDistSq) {
+            nearby.append(b);
+        }
+    }
+    return nearby;
+}
+
+void WormTracker::updateSingleWormAreaBaseline(const Tracking::DetectedBlob& blob)
+{
+    if (!blob.isValid || blob.area < m_minBlobArea) return;
+    // Allow seeding on the first valid single frame; thereafter skip boundary-clipped blobs
+    // so partial views don't pull the baseline down.
+    if (m_baselineAreaSamples > 0 && blob.touchesSearchWindow) return;
+
+    if (m_baselineAreaSamples == 0) {
+        m_baselineSingleWormArea = blob.area;
+        m_baselineAreaSamples = 1;
+        return;
+    }
+
+    // Ignore extreme outliers once warmed up so transient threshold glitches or missed merges
+    // cannot corrupt the single-worm reference.
+    if (m_baselineAreaSamples >= 5 &&
+        (blob.area < m_baselineSingleWormArea * 0.5 || blob.area > m_baselineSingleWormArea * 1.5)) {
+        return;
+    }
+
+    if (m_baselineAreaSamples < 10) {
+        m_baselineSingleWormArea =
+            (m_baselineSingleWormArea * m_baselineAreaSamples + blob.area) / (m_baselineAreaSamples + 1);
+    } else {
+        constexpr double alpha = 0.05;
+        m_baselineSingleWormArea = (1.0 - alpha) * m_baselineSingleWormArea + alpha * blob.area;
+    }
+    ++m_baselineAreaSamples;
+}
+
 // Detect merge by area increase
 bool WormTracker::detectMergeByAreaIncrease(const Tracking::DetectedBlob& currentBlob)
 {
     TRACKING_DEBUG().noquote() << getDebugLabel("detectMergeByAreaIncrease") << "detectMergeByAreaIncrease - CALLED with currentArea:" << currentBlob.area;
+
+    // Even immediately after resuming from a split or recovering from TrackingLost, a blob that
+    // is unmistakably multi-worm relative to this worm's single-worm baseline MUST enter
+    // TrackingMerged (otherwise two trackers can sit in TrackingSingle on the same multi-worm
+    // blob and collapse onto one worm when it later separates).
+    if (m_baselineAreaSamples >= 5 && m_baselineSingleWormArea > 0.0) {
+        const double baselineFactor =
+            (m_skipMergeDetectionNextFrame || !m_lastPrimaryBlob.isValid) ? 1.50 : 1.65;
+        if (currentBlob.area > m_baselineSingleWormArea * baselineFactor) {
+            TRACKING_DEBUG().noquote() << getDebugLabel("detectMergeByAreaIncrease")
+                              << "detectMergeByAreaIncrease - MERGE by baseline area - Current:" << currentBlob.area
+                              << "Baseline:" << m_baselineSingleWormArea
+                              << "Factor:" << baselineFactor;
+            return true;
+        }
+    }
 
     if (m_skipMergeDetectionNextFrame) {
         TRACKING_DEBUG().noquote() << getDebugLabel("detectMergeByAreaIncrease") << "detectMergeByAreaIncrease - Skipping merge detection this frame";
@@ -758,13 +1071,22 @@ bool WormTracker::detectMergeByAreaIncrease(const Tracking::DetectedBlob& curren
     }
 
     bool isMerge = false;
-    if (m_lastPrimaryBlob.isValid &&
-        currentBlob.area > m_lastPrimaryBlob.area * MERGE_CONFIRM_RELATIVE_AREA_FACTOR) {
-        isMerge = true;
-        TRACKING_DEBUG().noquote() << getDebugLabel("detectMergeByAreaIncrease")
-                          << "detectMergeByAreaIncrease - MERGE by relative area - Current:" << currentBlob.area
-                          << "Last:" << m_lastPrimaryBlob.area
-                          << "Factor:" << MERGE_CONFIRM_RELATIVE_AREA_FACTOR;
+    if (m_lastPrimaryBlob.isValid) {
+        // When the previous frame was clipped by the video border, its visible area is
+        // artificially small. Use at least the worm's single-worm baseline as reference so
+        // sliding/re-entering back into the frame doesn't falsely trigger TrackingMerged.
+        const double referenceArea =
+            (m_lastBlobVideoEdges != EdgeNone && m_baselineSingleWormArea > 0.0)
+                ? std::max(m_lastPrimaryBlob.area, m_baselineSingleWormArea)
+                : m_lastPrimaryBlob.area;
+        if (currentBlob.area > referenceArea * MERGE_CONFIRM_RELATIVE_AREA_FACTOR) {
+            isMerge = true;
+            TRACKING_DEBUG().noquote() << getDebugLabel("detectMergeByAreaIncrease")
+                              << "detectMergeByAreaIncrease - MERGE by relative area - Current:" << currentBlob.area
+                              << "Ref:" << referenceArea
+                              << "Last:" << m_lastPrimaryBlob.area
+                              << "Factor:" << MERGE_CONFIRM_RELATIVE_AREA_FACTOR;
+        }
     }
 
     if (currentBlob.area > m_maxBlobArea * MERGE_CONFIRM_ABSOLUTE_AREA_FACTOR) {
@@ -795,9 +1117,34 @@ bool WormTracker::updateTrackingState(const Tracking::DetectedBlob& blobForAncho
     }
 
     // Update state if changed
+    const Tracking::TrackerState prevState = m_currentState;
     if (m_currentState != nextState) {
         m_currentState = nextState;
         emit stateChanged(m_wormId, m_currentState);
+    }
+
+    // Maintain single-worm area baseline and non-shrinking merge-episode peak area.
+    const uint8_t currentVideoEdges =
+        videoEdgesTouched(blobForAnchor.boundingBox, frameSize) |
+        videoEdgesTouched(blobToReport.boundingBox, frameSize);
+    if (nextState == Tracking::TrackerState::TrackingSingle) {
+        // Avoid letting border-clipped partial bodies drag down the single-worm area baseline.
+        if (currentVideoEdges == EdgeNone || m_baselineAreaSamples == 0) {
+            updateSingleWormAreaBaseline(blobToReport);
+        }
+        m_peakMergedArea = 0.0;
+        m_peakMergedHullArea = 0.0;
+    } else if (nextState == Tracking::TrackerState::TrackingMerged) {
+        if (prevState != Tracking::TrackerState::TrackingMerged) {
+            m_peakMergedArea = blobToReport.area;
+            m_peakMergedHullArea = blobToReport.convexHullArea;
+        } else {
+            m_peakMergedArea = std::max(m_peakMergedArea, blobToReport.area);
+            m_peakMergedHullArea = std::max(m_peakMergedHullArea, blobToReport.convexHullArea);
+        }
+    } else {
+        m_peakMergedArea = 0.0;
+        m_peakMergedHullArea = 0.0;
     }
 
     // Update position tracking — for ring-shaped (coiled) blobs, snap to the nearest
@@ -835,6 +1182,10 @@ bool WormTracker::updateTrackingState(const Tracking::DetectedBlob& blobForAncho
     // Store blob information
     m_lastPrimaryBlob = blobForAnchor;
     m_lastFullBlob = blobToReport;
+    m_lastBlobVideoEdges = currentVideoEdges;
+    m_exitedAtVideoBorder = false;
+    m_videoBorderExitEdges = EdgeNone;
+    m_ignoredBorderBlobs.clear();
 
     // Emit position update
     emit positionUpdated(m_wormId, context.frameNumber,
@@ -928,7 +1279,24 @@ void WormTracker::resumeTrackingWithAssignedTarget(const Tracking::DetectedBlob&
     m_currentSearchWindow = adjustSearchWindowPos(m_lastKnownPosition, currentFrameCvSize);
     m_lastPrimaryBlob = targetBlob; // This is the anchor
     m_lastFullBlob = targetBlob;    // And also what's reported
-    m_currentState = Tracking::TrackerState::TrackingSingle; // Resumed as single
+    m_lastBlobVideoEdges = videoEdgesTouched(targetBlob.boundingBox, currentFrameCvSize);
+    m_exitedAtVideoBorder = false;
+    m_videoBorderExitEdges = EdgeNone;
+    m_ignoredBorderBlobs.clear();
+    // If a 3+ worm cluster split partially (e.g. into a 2-worm blob + 1 single worm),
+    // keep the tracker on the multi-worm blob in TrackingMerged so it detects the next split.
+    const bool stillMergedTarget =
+        (m_baselineSingleWormArea > 0.0) &&
+        (targetBlob.area > m_baselineSingleWormArea * 1.45);
+    if (stillMergedTarget) {
+        m_peakMergedArea = targetBlob.area;
+        m_peakMergedHullArea = targetBlob.convexHullArea;
+        m_currentState = Tracking::TrackerState::TrackingMerged;
+    } else {
+        m_peakMergedArea = 0.0;
+        m_peakMergedHullArea = 0.0;
+        m_currentState = Tracking::TrackerState::TrackingSingle; // Resumed as single
+    }
     m_skipMergeDetectionNextFrame = true; // Skip merge detection for one frame after resuming from split
     // emit stateChanged(m_wormId, m_currentState); // State change will be implicit in next positionUpdate
 

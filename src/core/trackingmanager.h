@@ -265,6 +265,7 @@ private:
     void launchExportWhenWorkersStopped();
     void handleExportFinished();
     double calculateIoU(const QRectF& r1, const QRectF& r2) const;
+    bool isBlobOccupiedByOtherSingleWorm(int signedWormId, int frameNumber, const QRectF& bbox) const;
     void assembleProcessedFrames(); // For parallel video processing
     size_t getProcessedVideoMemoryUsage() const; // Returns memory usage in bytes
     void clearProcessedVideoMemory(); // Clear processed video data from memory
@@ -327,6 +328,10 @@ private:
     //   frame -> list of distinct shared blobs observed on that frame (SharedBlob).
     //   This is the authoritative per-frame view used to reason about merges/splits independent of trackers.
     QMap<int, QList<SharedBlob>> m_frameMergeRecords;
+
+    // Active TrackingSingle worm bounding boxes per frame (frame -> signedWormId -> bbox),
+    // used during split resolution to avoid stealing a blob already owned by a single worm.
+    QMap<int, QMap<int, QRectF>> m_singleWormBlobsByFrame;
 
     // m_splitResolutionMap:
     //   frame -> (conceptualWormId -> chosen DetectedBlob) after a split decision for that frame.

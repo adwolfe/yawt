@@ -112,6 +112,7 @@ public:
     TrackingDirection getDirection() const { return m_direction; }
     Tracking::TrackerState getCurrentTrackerState() const { return m_currentState; }
     cv::Point2f getLastKnownPosition() const { return m_lastKnownPosition; }
+    double getBaselineSingleWormArea() const { return m_baselineSingleWormArea; }
     //Tracking::DetectedBlob getLastPrimaryBlob() const { return m_lastPrimaryBlob; } // Getter for the last tracked blob
 
 
@@ -191,6 +192,11 @@ private:
     Tracking::DetectedBlob expandBlobTouchingBoundary(const Tracking::DetectedBlob& initialBlob, 
                                                     QRectF& expandedRoi, const cv::Mat& frame);
     bool detectSplitByAreaReduction(const Tracking::DetectedBlob& currentBlob);
+    bool isMergedAreaBackToSingle(const Tracking::DetectedBlob& currentBlob) const;
+    QList<Tracking::DetectedBlob> filterNearbySplitCandidates(
+        const QList<Tracking::DetectedBlob>& candidates,
+        const QPointF& anchorCenter) const;
+    void updateSingleWormAreaBaseline(const Tracking::DetectedBlob& blob);
     bool detectMergeByAreaIncrease(const Tracking::DetectedBlob& currentBlob);
     Tracking::DetectedBlob findPersistingAnchor(const Tracking::DetectedBlob& currentBlob, 
                                               const cv::Size& frameSize, const FrameProcessingContext& context);
@@ -198,7 +204,17 @@ private:
     bool updateTrackingState(const Tracking::DetectedBlob& blobForAnchor, const Tracking::DetectedBlob& blobToReport,
                             const QList<Tracking::DetectedBlob>& splitCandidates, Tracking::TrackerState nextState,
                             const FrameProcessingContext& context, const cv::Size& frameSize, QRectF& currentSearchWindow);
-    bool isBlobTouchingBoundary(const Tracking::DetectedBlob& blob, const QRectF& roi);
+    bool isBlobTouchingBoundary(const Tracking::DetectedBlob& blob, const QRectF& roi, const cv::Size& frameSize) const;
+    enum VideoEdgeFlag : uint8_t {
+        EdgeNone   = 0,
+        EdgeLeft   = 1 << 0,
+        EdgeRight  = 1 << 1,
+        EdgeTop    = 1 << 2,
+        EdgeBottom = 1 << 3
+    };
+    uint8_t videoEdgesTouched(const QRectF& bbox, const cv::Size& frameSize, double marginPx = 2.0) const;
+    static double bboxGapDistance(const QRectF& a, const QRectF& b);
+    void filterBlobsForVideoBoundaryState(QList<Tracking::DetectedBlob>& blobs, const cv::Size& frameSize);
 
     // Helper functions
     FrameProcessingContext initializeFrameProcessing(const cv::Mat& frame, int sequenceIndex, const QRectF& searchRoi);
@@ -245,6 +261,25 @@ private:
     Tracking::DetectedBlob m_lastPrimaryBlob; // Characteristics of the blob successfully tracked in the *previous* frame
     Tracking::DetectedBlob m_lastFullBlob;  // basically a state descriptor
         // This is updated *after* processing a frame and choosing a target.
+
+    // Per-worm single-worm area baseline (updated only on clean TrackingSingle frames)
+    // and non-shrinking merge-episode peak area, used to prevent TrackingMerged from
+    // latching onto a single worm after a gradual or low-contrast separation.
+    double m_baselineSingleWormArea = 0.0;
+    int    m_baselineAreaSamples = 0;
+    double m_peakMergedArea = 0.0;
+    double m_peakMergedHullArea = 0.0;
+
+    // Video-boundary exit/reentry state: remembers where a worm left the field of view
+    // so it stays Lost rather than jumping onto another worm, while re-acquiring if it
+    // re-enters along the same video border near the exit point.
+    uint8_t     m_lastBlobVideoEdges = EdgeNone;
+    bool        m_exitedAtVideoBorder = false;
+    cv::Point2f m_videoBorderExitPoint{0.f, 0.f};
+    uint8_t     m_videoBorderExitEdges = EdgeNone;
+    // Bounding boxes of interior/exiting border blobs ignored on the previous Lost frame,
+    // so an interior worm shrinking as it exits cannot be mistaken for a new re-entry.
+    QList<QRectF> m_ignoredBorderBlobs;
 };
 
 #endif // WORMTRACKER_H

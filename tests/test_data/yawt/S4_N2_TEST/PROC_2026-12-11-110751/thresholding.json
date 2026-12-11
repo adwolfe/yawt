@@ -1,0 +1,11 @@
+{
+    "adaptiveBlockSize": 11,
+    "adaptiveCValue": 2,
+    "algorithm": 0,
+    "assumeLightBackground": true,
+    "blurKernelSize": 5,
+    "blurSigmaX": 0,
+    "enableBackgroundSubtraction": false,
+    "enableBlur": false,
+    "globalThresholdValue": 100
+}
