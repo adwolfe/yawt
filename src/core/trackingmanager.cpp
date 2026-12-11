@@ -970,7 +970,8 @@ bool TrackingManager::attemptImmediateSplitResolution(int signedWormId, int fram
 
             QList<int> otherWormBlobIds;
             for (const SharedBlob& blob : m_frameMergeRecords[frameNumber]) {
-                if (blob.selectedByWormTrackerId == otherWormId) {
+                if (blob.selectedByWormTrackerId == otherWormId ||
+                    blob.claimedByWormTrackerIds.contains(otherWormId)) {
                     otherWormBlobIds.append(blob.uniqueId);
                 }
             }
@@ -1001,7 +1002,7 @@ bool TrackingManager::attemptImmediateSplitResolution(int signedWormId, int fram
                 if (blob.uniqueId == preferredBlobId && !blob.isClaimed() &&
                     !isBlobOccupiedByOtherSingleWorm(signedWormId, frameNumber, blob.currentBoundingBox)) {
                     // Claim the blob
-                    blob.selectedByWormTrackerId = signedWormId;
+                    blob.addClaim(signedWormId);
 
                     // Create the blob to assign
                     blobToAssign.isValid = true;
@@ -1085,7 +1086,7 @@ bool TrackingManager::attemptImmediateSplitResolution(int signedWormId, int fram
                 SharedBlob* closestBlob = availableBlobs.first().blob;
 
                 // Claim this blob
-                closestBlob->selectedByWormTrackerId = signedWormId;
+                closestBlob->addClaim(signedWormId);
 
                 // Update the mapping
                 m_wormToSharedBlobIdMap[signedWormId] = closestBlob->uniqueId;
@@ -1105,7 +1106,68 @@ bool TrackingManager::attemptImmediateSplitResolution(int signedWormId, int fram
                                   << "Distance:" << QString::number(std::sqrt(availableBlobs.first().distance), 'f', 2);
                 resolutionSuccess = true;
             } else {
-                TRACKING_DEBUG().noquote() << QString("TM: %1|FN%2|No available alternative blobs found.").arg(signedWormId).arg(frameNumber);
+                // Partial multi-worm split fallback (e.g. 3 worms -> 2-worm blob + 1 single worm):
+                // All candidate SharedBlobs have at least one claimant, so check if a participating
+                // blob is still clearly multi-worm (> 1.45x single-worm baseline) and can host
+                // another TrackingMerged tracker instead of forcing this tracker into TrackingLost.
+                const double baselineArea = trackerInstance->getBaselineSingleWormArea();
+                double smallestParticipatingArea = std::numeric_limits<double>::max();
+                for (const SharedBlob& blob : m_frameMergeRecords[frameNumber]) {
+                    if (blob.participatingWormTrackerIDs.contains(signedWormId) && blob.currentArea > 0.0) {
+                        smallestParticipatingArea = std::min(smallestParticipatingArea, blob.currentArea);
+                    }
+                }
+                const double multiWormAreaThreshold =
+                    (baselineArea > 0.0)
+                        ? (baselineArea * 1.45)
+                        : (smallestParticipatingArea < std::numeric_limits<double>::max()
+                               ? smallestParticipatingArea * 1.45
+                               : std::numeric_limits<double>::max());
+
+                SharedBlob* bestMultiBlob = nullptr;
+                double bestAreaPerWorm = -1.0;
+                double bestDistSq = std::numeric_limits<double>::max();
+                for (SharedBlob& blob : m_frameMergeRecords[frameNumber]) {
+                    if (!blob.participatingWormTrackerIDs.contains(signedWormId)) continue;
+                    if (blob.claimedByWormTrackerIds.contains(signedWormId)) continue;
+                    if (isBlobOccupiedByOtherSingleWorm(signedWormId, frameNumber, blob.currentBoundingBox)) continue;
+                    if (blob.currentArea <= multiWormAreaThreshold) continue;
+
+                    const double areaPerWorm = blob.currentArea / static_cast<double>(blob.claimCount() + 1);
+                    const QPointF blobPos(blob.currentCentroid.x, blob.currentCentroid.y);
+                    const double dx = blobPos.x() - lastKnownPos.x();
+                    const double dy = blobPos.y() - lastKnownPos.y();
+                    const double distSq = dx * dx + dy * dy;
+
+                    if (areaPerWorm > bestAreaPerWorm + 1e-6 ||
+                        (std::abs(areaPerWorm - bestAreaPerWorm) <= 1e-6 && distSq < bestDistSq)) {
+                        bestAreaPerWorm = areaPerWorm;
+                        bestDistSq = distSq;
+                        bestMultiBlob = &blob;
+                    }
+                }
+
+                if (bestMultiBlob) {
+                    bestMultiBlob->addClaim(signedWormId);
+                    m_wormToSharedBlobIdMap[signedWormId] = bestMultiBlob->uniqueId;
+
+                    blobToAssign.isValid = true;
+                    blobToAssign.centroid = QPointF(bestMultiBlob->currentCentroid.x, bestMultiBlob->currentCentroid.y);
+                    blobToAssign.boundingBox = bestMultiBlob->currentBoundingBox;
+                    blobToAssign.area = bestMultiBlob->currentArea;
+                    blobToAssign.convexHullArea = bestMultiBlob->currentConvexHullArea;
+                    blobToAssign.contourPoints = bestMultiBlob->contourPoints;
+                    blobToAssign.holeContourPoints = bestMultiBlob->holeContourPoints;
+
+                    TRACKING_DEBUG().noquote() << QString("TM: %1|FN%2|*** SHARED STILL-MERGED BLOB ***").arg(signedWormId).arg(frameNumber)
+                                      << bestMultiBlob->uniqueId
+                                      << "Area:" << blobToAssign.area
+                                      << "Claims:" << bestMultiBlob->claimCount()
+                                      << "Pos:" << blobToAssign.centroid.x() << "," << blobToAssign.centroid.y();
+                    resolutionSuccess = true;
+                } else {
+                    TRACKING_DEBUG().noquote() << QString("TM: %1|FN%2|No available alternative blobs found.").arg(signedWormId).arg(frameNumber);
+                }
             }
         } else {
             // Fallback to original method if we can't find the tracker
@@ -1115,7 +1177,7 @@ bool TrackingManager::attemptImmediateSplitResolution(int signedWormId, int fram
             for (SharedBlob& blob : m_frameMergeRecords[frameNumber]) {
                 if (blob.participatingWormTrackerIDs.contains(signedWormId) && !blob.isClaimed()) {
                     // Claim this blob
-                    blob.selectedByWormTrackerId = signedWormId;
+                    blob.addClaim(signedWormId);
 
                     // Update the mapping
                     m_wormToSharedBlobIdMap[signedWormId] = blob.uniqueId;

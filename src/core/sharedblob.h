@@ -19,6 +19,21 @@ struct SharedBlob {
     // 0 = unclaimed; valid signed tracker IDs are always non-zero (+id forward, -id backward).
     static constexpr int kUnclaimedTrackerId = 0;
     int selectedByWormTrackerId = kUnclaimedTrackerId;
+    // All trackers that have claimed this SharedBlob on this frame (1 for a single-worm blob;
+    // may be >= 2 when a 3+ worm cluster splits partially into a still-merged sub-cluster).
+    QSet<int> claimedByWormTrackerIds;
 
-    bool isClaimed() const { return selectedByWormTrackerId != kUnclaimedTrackerId; }
+    bool isClaimed() const {
+        return selectedByWormTrackerId != kUnclaimedTrackerId || !claimedByWormTrackerIds.isEmpty();
+    }
+    int claimCount() const {
+        if (!claimedByWormTrackerIds.isEmpty()) return claimedByWormTrackerIds.size();
+        return (selectedByWormTrackerId != kUnclaimedTrackerId) ? 1 : 0;
+    }
+    void addClaim(int signedTrackerId) {
+        if (selectedByWormTrackerId == kUnclaimedTrackerId) {
+            selectedByWormTrackerId = signedTrackerId;
+        }
+        claimedByWormTrackerIds.insert(signedTrackerId);
+    }
 };

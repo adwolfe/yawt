@@ -386,6 +386,66 @@ void testBoundaryExitAndReentryAtSameEdge()
             "followed re-entered worm back into the interior");
 }
 
+// Scenario 7: Immediate re-merge on the very next frame after resuming from a split
+// (when m_skipMergeDetectionNextFrame == true). Must still enter TrackingMerged when the
+// blob area is clearly multi-worm (> 1.50x single-worm baseline), instead of sitting in
+// TrackingSingle on a multi-worm blob.
+void testImmediateRemergeAfterSplitEntersMerged()
+{
+    const cv::Size sz(300, 300);
+    std::vector<cv::Mat> frames;
+    for (int f = 0; f < 22; ++f) {
+        cv::Mat img = cv::Mat::zeros(sz, CV_8UC1);
+        if (f < 8) {
+            // Single worm baseline (~214 px²)
+            drawWorm(img, {140, 130}, {162, 130}, 7);
+            drawWorm(img, {140, 175}, {162, 175}, 7);
+        } else if (f < 12) {
+            // Merged (~430 px²)
+            drawWorm(img, {136, 146}, {166, 146}, 7);
+            drawWorm(img, {136, 154}, {166, 154}, 7);
+        } else if (f == 12) {
+            // Brief 1-frame split into two single worms (~214 px² each)
+            drawWorm(img, {140, 136}, {162, 136}, 7);
+            drawWorm(img, {140, 164}, {162, 164}, 7);
+        } else if (f < 17) {
+            // Immediate re-merge on f=13 (right when m_skipMergeDetectionNextFrame == true!)
+            drawWorm(img, {136, 146}, {166, 146}, 7);
+            drawWorm(img, {136, 154}, {166, 154}, 7);
+        } else {
+            // Final clean separation
+            const int sep = 14 + (f - 17) * 3;
+            drawWorm(img, {140, 150 - sep}, {162, 150 - sep}, 7);
+            drawWorm(img, {140, 150 + sep}, {162, 150 + sep}, 7);
+        }
+        frames.push_back(img);
+    }
+
+    const QRectF initWindow(151 - 30, 130 - 30, 60, 60);
+    int splitCount = 0;
+    auto log = runSingleTracker(1, frames, initWindow,
+        [&](int, const QList<Tracking::DetectedBlob>& cands) {
+            ++splitCount;
+            Tracking::DetectedBlob upper = cands.first();
+            for (const auto& c : cands) {
+                if (c.centroid.y() < upper.centroid.y()) upper = c;
+            }
+            return upper;
+        });
+
+    bool sawRemergedAt13 = false;
+    for (const auto& rec : log) {
+        if (rec.frame == 13 && rec.state == Tracking::TrackerState::TrackingMerged) {
+            sawRemergedAt13 = true;
+        }
+    }
+    require(sawRemergedAt13, "immediately re-entered TrackingMerged at frame 13 despite post-split skip flag");
+    require(splitCount >= 2, "detected both the frame-12 split and the final frame-17 split (got " +
+                                 std::to_string(splitCount) + ")");
+    require(!log.empty() && log.back().state == Tracking::TrackerState::TrackingSingle,
+            "finished in TrackingSingle after second split");
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -398,6 +458,7 @@ int main(int argc, char** argv)
         testLowContrastSeparationDoesNotLatch();
         testBoundaryExitDoesNotJumpToNearbyWorm();
         testBoundaryExitAndReentryAtSameEdge();
+        testImmediateRemergeAfterSplitEntersMerged();
     } catch (const std::exception& ex) {
         std::cerr << ex.what() << std::endl;
         return 1;

@@ -834,6 +834,98 @@ void runBundledTestDataRegressions(int numRuns, bool strictDeterminism)
                   << " runs, all 3 worms tracked distinctly across 1140..1250, 0 lost in late encounter)"
                   << std::endl;
     }
+
+    // 3. S4_N2_TEST3: 3 worms, 1750 frames — 3-worm merge with partial 3->(2+1) splits and
+    //    immediate re-merge at frames 1260..1324. Previously starved the 3rd tracker with an
+    //    invalid blob on frame 1262, leaving 2 trackers in TrackingSingle on the 2-worm cluster
+    //    and abandoning the exited 3rd worm completely untracked across frames 1267..1322.
+    const QString test3Proc = repoRoot.filePath(QStringLiteral("tests/test_data/yawt/S4_N2_TEST3/PROC_2026-12-11-115101"));
+    if (QFileInfo::exists(test3Proc + "/worms.json")) {
+        const RunConfig cfg = loadRunConfigFromProcDir(test3Proc, QString(), -1, -1);
+        const int runs = std::min(numRuns, 3);
+        std::vector<RunResult> results;
+        for (int r = 0; r < runs; ++r) {
+            results.push_back(executeTrackingRun(cfg));
+            check(results.back().counts.stuckMerged == 0,
+                  "S4_N2_TEST3 run " + std::to_string(r + 1) + " had stuck-merged frames");
+            const auto& tracks = results.back().tracks;
+            check(tracks.size() == 3, "S4_N2_TEST3: expected 3 worm tracks");
+
+            std::map<int, std::map<int, Tracking::TrackPoint>> byFrame;
+            for (const auto& [wid, pts] : tracks) {
+                for (const auto& tp : pts) {
+                    if (tp.frameNumber >= 1255 && tp.frameNumber <= 1330) {
+                        check(tp.quality != Tracking::TrackPointQuality::Lost,
+                              "S4_N2_TEST3 run " + std::to_string(r + 1) +
+                                  ": unexpected Lost during 3-worm encounter at frame " +
+                                  std::to_string(tp.frameNumber) + " worm " + std::to_string(wid));
+                        byFrame[tp.frameNumber][wid] = tp;
+                    }
+                }
+            }
+
+            // Fully separated frames right before and after the 2-worm + 1-single phase:
+            // all 3 trackers must be Single and pairwise > 10 px apart.
+            for (int f : {1267, 1268, 1323, 1324}) {
+                const auto& m = byFrame.at(f);
+                check(m.size() == 3, "S4_N2_TEST3 missing worm at frame " + std::to_string(f));
+                std::vector<cv::Point2f> pts;
+                for (const auto& [wid, tp] : m) {
+                    check(tp.quality == Tracking::TrackPointQuality::Single,
+                          "S4_N2_TEST3 run " + std::to_string(r + 1) + ": worm " +
+                              std::to_string(wid) + " not Single at separated frame " + std::to_string(f));
+                    pts.push_back(tp.position);
+                }
+                for (size_t i = 0; i < pts.size(); ++i) {
+                    for (size_t j = i + 1; j < pts.size(); ++j) {
+                        const double dx = pts[i].x - pts[j].x;
+                        const double dy = pts[i].y - pts[j].y;
+                        check(std::sqrt(dx * dx + dy * dy) > 10.0,
+                              "S4_N2_TEST3 run " + std::to_string(r + 1) +
+                                  ": two trackers collapsed onto same worm at frame " + std::to_string(f));
+                    }
+                }
+            }
+
+            // During frames 1275..1322, 1 worm exited the 3-worm merge (Single, separated > 20 px)
+            // while the other 2 remained Merged: verify 1 Single + 2 Merged and separated by > 20 px.
+            for (int f : {1275, 1290, 1300, 1315, 1322}) {
+                const auto& m = byFrame.at(f);
+                std::vector<cv::Point2f> singles;
+                std::vector<cv::Point2f> mergeds;
+                for (const auto& [wid, tp] : m) {
+                    if (tp.quality == Tracking::TrackPointQuality::Single) singles.push_back(tp.position);
+                    else if (tp.quality == Tracking::TrackPointQuality::Merged) mergeds.push_back(tp.position);
+                }
+                check(singles.size() == 1 && mergeds.size() == 2,
+                      "S4_N2_TEST3 run " + std::to_string(r + 1) +
+                          ": expected 1 Single + 2 Merged at frame " + std::to_string(f) +
+                          " (got Single=" + std::to_string(singles.size()) +
+                          ", Merged=" + std::to_string(mergeds.size()) + ")");
+                for (const auto& mp : mergeds) {
+                    const double dx = singles[0].x - mp.x;
+                    const double dy = singles[0].y - mp.y;
+                    check(std::sqrt(dx * dx + dy * dy) > 20.0,
+                          "S4_N2_TEST3 run " + std::to_string(r + 1) +
+                              ": Single worm not tracking the exited blob at frame " + std::to_string(f));
+                }
+            }
+
+            if (r > 0) {
+                const TrackDiffReport diff = compareTracks(results[0].tracks, results[r].tracks, 0.5);
+                check(diff.setPositionsMatch,
+                      "S4_N2_TEST3 run " + std::to_string(r + 1) + " diverged in position set at frame " +
+                          std::to_string(diff.firstSetDiffFrame));
+                if (strictDeterminism) {
+                    check(diff.exactMatch, "S4_N2_TEST3 strict determinism failed at frame " +
+                                               std::to_string(diff.firstDiffFrame));
+                }
+            }
+        }
+        std::cout << "[PASS] fixture S4_N2_TEST3 (" << runs
+                  << " runs, 3->(2+1) partial split & exited worm tracked cleanly across 1260..1324, StuckMergedEst=0)"
+                  << std::endl;
+    }
 }
 
 void runRealProcRepeatability(const QString& procDir,

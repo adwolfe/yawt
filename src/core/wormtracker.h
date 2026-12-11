@@ -112,6 +112,7 @@ public:
     TrackingDirection getDirection() const { return m_direction; }
     Tracking::TrackerState getCurrentTrackerState() const { return m_currentState; }
     cv::Point2f getLastKnownPosition() const { return m_lastKnownPosition; }
+    double getBaselineSingleWormArea() const { return m_baselineSingleWormArea; }
     //Tracking::DetectedBlob getLastPrimaryBlob() const { return m_lastPrimaryBlob; } // Getter for the last tracked blob
 
 

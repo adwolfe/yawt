@@ -1049,6 +1049,22 @@ bool WormTracker::detectMergeByAreaIncrease(const Tracking::DetectedBlob& curren
 {
     TRACKING_DEBUG().noquote() << getDebugLabel("detectMergeByAreaIncrease") << "detectMergeByAreaIncrease - CALLED with currentArea:" << currentBlob.area;
 
+    // Even immediately after resuming from a split or recovering from TrackingLost, a blob that
+    // is unmistakably multi-worm relative to this worm's single-worm baseline MUST enter
+    // TrackingMerged (otherwise two trackers can sit in TrackingSingle on the same multi-worm
+    // blob and collapse onto one worm when it later separates).
+    if (m_baselineAreaSamples >= 5 && m_baselineSingleWormArea > 0.0) {
+        const double baselineFactor =
+            (m_skipMergeDetectionNextFrame || !m_lastPrimaryBlob.isValid) ? 1.50 : 1.65;
+        if (currentBlob.area > m_baselineSingleWormArea * baselineFactor) {
+            TRACKING_DEBUG().noquote() << getDebugLabel("detectMergeByAreaIncrease")
+                              << "detectMergeByAreaIncrease - MERGE by baseline area - Current:" << currentBlob.area
+                              << "Baseline:" << m_baselineSingleWormArea
+                              << "Factor:" << baselineFactor;
+            return true;
+        }
+    }
+
     if (m_skipMergeDetectionNextFrame) {
         TRACKING_DEBUG().noquote() << getDebugLabel("detectMergeByAreaIncrease") << "detectMergeByAreaIncrease - Skipping merge detection this frame";
         return false;
