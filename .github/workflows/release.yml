@@ -89,14 +89,14 @@ jobs:
         with:
           arch: x64
 
-      - name: Install Qt6 (MSVC 2022 + qtsvg)
+      - name: Install Qt6 (MSVC 2022)
         uses: jurplel/install-qt-action@v4
         with:
           version: '6.8.*'
           host: 'windows'
           target: 'desktop'
           arch: 'win64_msvc2022_64'
-          modules: 'qtsvg'
+          setup-python: 'false'
           cache: true
 
       - name: Cache and install OpenCV 4.10.0 (Windows prebuilt)
