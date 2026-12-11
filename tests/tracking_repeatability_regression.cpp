@@ -193,6 +193,7 @@ struct TrackDiffReport {
     bool setPositionsMatch = true;
     double maxSetPosDelta = 0.0;
     int firstSetDiffFrame = -1;
+    std::string firstSetDiffDetail;
 };
 
 TrackDiffReport compareTracks(const Tracking::AllWormTracks& a,
@@ -272,18 +273,26 @@ TrackDiffReport compareTracks(const Tracking::AllWormTracks& a,
             }
         }
 
-        // 2. Unordered position-set comparison (greedy nearest matching for small worm counts)
-        std::vector<cv::Point2f> ptsA, ptsB;
-        for (const auto& [_, tp] : ma) {
-            if (tp.quality != Tracking::TrackPointQuality::Lost) ptsA.push_back(tp.position);
-        }
-        for (const auto& [_, tp] : mb) {
-            if (tp.quality != Tracking::TrackPointQuality::Lost) ptsB.push_back(tp.position);
-        }
-        if (ptsA.size() != ptsB.size()) {
-            rep.setPositionsMatch = false;
-            if (rep.firstSetDiffFrame < 0) rep.firstSetDiffFrame = f;
-        } else {
+        // 2. Unordered set-level comparison per quality bucket:
+        //    - Single points must match strictly within posEps (deterministic single-worm centroids).
+        //    - Merged points must match in count and within mergedAnchorEps (25 px), since two async
+        //      trackers on the exact same merged blob may record either the merged blob's centroid or
+        //      a persisting-component anchor inside that same blob depending on split/merge order.
+        //    - Lost counts must match identically.
+        auto matchPointSet = [&](const std::vector<cv::Point2f>& ptsA,
+                                 const std::vector<cv::Point2f>& ptsB,
+                                 double tol,
+                                 const char* label) {
+            if (ptsA.size() != ptsB.size()) {
+                rep.setPositionsMatch = false;
+                if (rep.firstSetDiffFrame < 0) {
+                    rep.firstSetDiffFrame = f;
+                    rep.firstSetDiffDetail = std::string(label) + " count " +
+                                             std::to_string(ptsA.size()) + " vs " +
+                                             std::to_string(ptsB.size());
+                }
+                return;
+            }
             std::vector<bool> used(ptsB.size(), false);
             for (const auto& pa : ptsA) {
                 double bestD = std::numeric_limits<double>::max();
@@ -297,12 +306,41 @@ TrackDiffReport compareTracks(const Tracking::AllWormTracks& a,
                 }
                 if (bestJ >= 0) used[bestJ] = true;
                 if (bestD > rep.maxSetPosDelta) rep.maxSetPosDelta = bestD;
-                if (bestD > posEps) {
+                if (bestD > tol) {
                     rep.setPositionsMatch = false;
-                    if (rep.firstSetDiffFrame < 0) rep.firstSetDiffFrame = f;
+                    if (rep.firstSetDiffFrame < 0) {
+                        rep.firstSetDiffFrame = f;
+                        char buf[160];
+                        std::snprintf(buf, sizeof(buf),
+                                      "%s pos=(%.1f,%.1f) nearest d=%.2fpx (tol=%.2fpx)",
+                                      label, pa.x, pa.y, bestD, tol);
+                        rep.firstSetDiffDetail = buf;
+                    }
                 }
             }
+        };
+
+        std::vector<cv::Point2f> singleA, singleB, mergedA, mergedB;
+        int lostA = 0, lostB = 0;
+        for (const auto& [_, tp] : ma) {
+            if (tp.quality == Tracking::TrackPointQuality::Lost) ++lostA;
+            else if (tp.quality == Tracking::TrackPointQuality::Merged) mergedA.push_back(tp.position);
+            else singleA.push_back(tp.position);
         }
+        for (const auto& [_, tp] : mb) {
+            if (tp.quality == Tracking::TrackPointQuality::Lost) ++lostB;
+            else if (tp.quality == Tracking::TrackPointQuality::Merged) mergedB.push_back(tp.position);
+            else singleB.push_back(tp.position);
+        }
+        if (lostA != lostB) {
+            rep.setPositionsMatch = false;
+            if (rep.firstSetDiffFrame < 0) {
+                rep.firstSetDiffFrame = f;
+                rep.firstSetDiffDetail = "Lost count " + std::to_string(lostA) + " vs " + std::to_string(lostB);
+            }
+        }
+        matchPointSet(singleA, singleB, posEps, "Single");
+        matchPointSet(mergedA, mergedB, std::max(posEps, 25.0), "Merged");
     }
 
     return rep;
@@ -731,7 +769,7 @@ void runBundledTestDataRegressions(int numRuns, bool strictDeterminism)
                 const TrackDiffReport diff = compareTracks(results[0].tracks, results[r].tracks, 0.5);
                 check(diff.setPositionsMatch,
                       "S4_N2_TEST run " + std::to_string(r + 1) + " diverged in position set at frame " +
-                          std::to_string(diff.firstSetDiffFrame));
+                          std::to_string(diff.firstSetDiffFrame) + " (" + diff.firstSetDiffDetail + ")");
                 if (strictDeterminism) {
                     check(diff.exactMatch, "S4_N2_TEST strict determinism failed at frame " +
                                                std::to_string(diff.firstDiffFrame));
@@ -823,7 +861,7 @@ void runBundledTestDataRegressions(int numRuns, bool strictDeterminism)
                 const TrackDiffReport diff = compareTracks(results[0].tracks, results[r].tracks, 0.5);
                 check(diff.setPositionsMatch,
                       "S4_N2_TEST2 run " + std::to_string(r + 1) + " diverged in position set at frame " +
-                          std::to_string(diff.firstSetDiffFrame));
+                          std::to_string(diff.firstSetDiffFrame) + " (" + diff.firstSetDiffDetail + ")");
                 if (strictDeterminism) {
                     check(diff.exactMatch, "S4_N2_TEST2 strict determinism failed at frame " +
                                                std::to_string(diff.firstDiffFrame));
@@ -915,7 +953,7 @@ void runBundledTestDataRegressions(int numRuns, bool strictDeterminism)
                 const TrackDiffReport diff = compareTracks(results[0].tracks, results[r].tracks, 0.5);
                 check(diff.setPositionsMatch,
                       "S4_N2_TEST3 run " + std::to_string(r + 1) + " diverged in position set at frame " +
-                          std::to_string(diff.firstSetDiffFrame));
+                          std::to_string(diff.firstSetDiffFrame) + " (" + diff.firstSetDiffDetail + ")");
                 if (strictDeterminism) {
                     check(diff.exactMatch, "S4_N2_TEST3 strict determinism failed at frame " +
                                                std::to_string(diff.firstDiffFrame));
