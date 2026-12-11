@@ -8,6 +8,8 @@
 #include <QTextStream>
 #include <QXmlStreamWriter>
 #include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QDateTime>
 #include <algorithm>
 #include <array>

@@ -4,9 +4,12 @@
 #include "src/utils/yawtjsonio.h"
 #include <QApplication>
 #include <QDialogButtonBox>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLoggingCategory>
 #include <QProgressBar>
@@ -23,9 +26,7 @@
 #include <stdexcept>
 #ifdef Q_OS_UNIX
 #include <csignal>
-#ifdef Q_OS_UNIX
 #include <sys/resource.h>
-#endif
 #endif
 
 static void check(bool condition, const char* message) {
