@@ -79,6 +79,11 @@ jobs:
           }
           "label=$label" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Set up MSVC x64 environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
