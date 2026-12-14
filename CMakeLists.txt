@@ -311,6 +311,7 @@ if(BUILD_TESTING)
   set(YAWT_REGRESSION_TESTS
       background_subtraction_regression
       centerline_endpoint_regression
+      centerline_pipeline_regression
       disk_access_regression
       facing_timeline_regression
       merge_split_regression

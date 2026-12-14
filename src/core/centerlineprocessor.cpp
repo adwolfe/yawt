@@ -1553,11 +1553,10 @@ if (er.topology == Tracking::TopologyState::Clean &&
                 blob.centerline.tailTipIdx = er2.tailIdx;
                 blob.centerline.topology      = er2.topology;
                 centerline.clear();
-                if (req.deferSelfCrossedRouting &&
-                    er2.topology == Tracking::TopologyState::SelfCrossed) {
-                    debugRecord.branch = Debug::CenterlineBranch::SelfCrossedUnresolved;
-                    debugRecord.decisions << QStringLiteral("synthetic hole reclassified frame as SelfCrossed; deferred routing to contact bridge");
-                } else if (!runRouteSelection(blob, er2)) {
+                // Verify the synthetic hole actually supports a body-length route before
+                // keeping it; short blobs cropped at the video boundary fail this check
+                // and must restore their clean D-1 path.
+                if (!runRouteSelection(blob, er2)) {
                     blob = savedBlob;
                     centerline = prevCl;
                     debugRecord.decisions << QStringLiteral("synthetic hole retry failed; restored D-1 path");
