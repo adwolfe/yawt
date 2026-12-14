@@ -1,4 +1,5 @@
 #include "centerlineworker.h"
+#include "centerlinemerge.h"
 #include "centerlineprocessor.h"
 #include "centerlinetrack.h"
 #include "../debug/debugdatastore.h"
@@ -800,21 +801,64 @@ void CenterlineWorker::doWork()
     const int nPts = std::max(4, m_snakeParams.nPoints);
     int processedWorms = 0;
 
+    // Shared IO callbacks used by per-worm passes and optional Pass 4 merge pass.
+    Centerline::CenterlineFrameIo sharedIo;
+    sharedIo.getDetectedBlobsForFrame = [this](int frameNumber) {
+        return getDetectedBlobsForFrame(frameNumber);
+    };
+    sharedIo.getMergeGroupsForFrame = [this](int frameNumber) {
+        return getMergeGroupsForFrame(frameNumber);
+    };
+    sharedIo.getTipBaseline = [this](int id) {
+        return getTipBaseline(id);
+    };
+    sharedIo.setDetectedBlobForFrame = [this](int frameNumber, int id,
+                                              const Tracking::DetectedBlob& blob) {
+        setDetectedBlobForFrame(frameNumber, id, blob);
+    };
+    sharedIo.recordTipFeatureSample = [this](int id, float curvatureMagnitude, float width) {
+        recordTipFeatureSample(id, curvatureMagnitude, width);
+    };
+    sharedIo.recordBodyLengthSample = [this](int id, float length) {
+        recordBodyLengthSample(id, length);
+    };
+    sharedIo.setCenterlineDebugFrame = [this](const Debug::CenterlineFrameDebug& record) {
+        setCenterlineDebugFrame(record);
+    };
+    sharedIo.getCenterlineDebugFrame = [this](int id, int frameNumber, Debug::CenterlineFrameDebug& out) {
+        if (!m_debugStore) return false;
+        QMutexLocker locker(m_sharedStorageMutex.data());
+        return m_debugStore->getCenterlineFrame(id, frameNumber, out);
+    };
+
+    // Kept alive across the per-worm loop so Pass 4 can read sorted tracks
+    // and self-calibrated worm geometry baselines after Passes 1-3 settle.
+    std::vector<Tracking::Track> sortedTracksByIdx;
+    sortedTracksByIdx.reserve(assignedTracks.size());
+    std::vector<Centerline::MergeWormInfo> mergeWormInfos;
+    mergeWormInfos.reserve(assignedTracks.size());
+    std::map<int, QSet<int>> pendingReviewByWorm;
+
     for (const auto& trackEntry : assignedTracks) {
         const int wormId = trackEntry.first;
 
-        Tracking::Track sortedPoints = trackEntry.second;
+        sortedTracksByIdx.push_back(trackEntry.second);
+        Tracking::Track& sortedPoints = sortedTracksByIdx.back();
         std::sort(sortedPoints.begin(), sortedPoints.end(),
                   [](const Tracking::TrackPoint& a,
                      const Tracking::TrackPoint& b) {
                       return a.frameNumber < b.frameNumber;
                   });
 
-        // ── Sweep 0 — body length learning ──────────────────────────────
+        // ── Sweep 0 — body length & width baseline learning ──────────────
         // Read-only: skeleton on a TEMPORARY blob copy so storage stays
         // untouched. Only non-ring, non-merged, non-lost frames contribute.
         std::vector<float> validLengths;
+        std::vector<float> validAreas;
+        std::vector<float> validHalfWidths;
         validLengths.reserve(sortedPoints.size());
+        validAreas.reserve(sortedPoints.size());
+        validHalfWidths.reserve(sortedPoints.size());
         for (const Tracking::TrackPoint& tp : sortedPoints) {
             if (tp.quality == Tracking::TrackPointQuality::Merged ||
                 tp.quality == Tracking::TrackPointQuality::Lost) continue;
@@ -823,23 +867,42 @@ void CenterlineWorker::doWork()
             if (!frameBlobs.contains(wormId)) continue;
             Tracking::DetectedBlob temp = frameBlobs[wormId];
             if (!temp.isValid || temp.contourPoints.empty()) continue;
+            if (temp.area > 0.0) {
+                validAreas.push_back(static_cast<float>(temp.area));
+            }
             if (!temp.holeContourPoints.empty()) continue;
             if (Centerline::populateCenterlineFromContour(temp) &&
                 temp.centerline.points.size() >= 2) {
                 std::vector<cv::Point2f> p(temp.centerline.points.begin(),
                                            temp.centerline.points.end());
                 // Same measure as the clean-frame baseline, so the two agree.
-                validLengths.push_back(Centerline::resampledArcLength(p, nPts));
+                const float len = Centerline::resampledArcLength(p, nPts);
+                validLengths.push_back(len);
+                if (temp.area > 0.0 && len > 5.f) {
+                    validHalfWidths.push_back(static_cast<float>(temp.area) / (2.f * len));
+                }
             }
         }
 
-        float refLength = 0.f;
-        if (!validLengths.empty()) {
-            std::nth_element(validLengths.begin(),
-                             validLengths.begin() + validLengths.size() / 2,
-                             validLengths.end());
-            refLength = validLengths[validLengths.size() / 2];
-        }
+        auto medianVec = [](std::vector<float>& v) -> float {
+            if (v.empty()) return 0.f;
+            std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+            return v[v.size() / 2];
+        };
+
+        const float refLength = medianVec(validLengths);
+        const float refArea = medianVec(validAreas);
+        const float halfWidth = validHalfWidths.empty()
+                                    ? 2.2f
+                                    : std::clamp(medianVec(validHalfWidths), 1.2f, 8.0f);
+
+        Centerline::MergeWormInfo mwi;
+        mwi.wormId = wormId;
+        mwi.sortedPoints = &sortedPoints;
+        mwi.refLength = refLength;
+        mwi.refArea = refArea;
+        mwi.halfWidth = halfWidth;
+        mergeWormInfos.push_back(mwi);
 
         Centerline::CenterlineFrameContext context;
         context.wormId = wormId;
@@ -849,35 +912,7 @@ void CenterlineWorker::doWork()
         context.snakeParams = m_snakeParams;
         context.captureDebug = m_debugStore && DebugUtils::isDebugCaptureEnabled();
 
-        Centerline::CenterlineFrameIo io;
-        io.getDetectedBlobsForFrame = [this](int frameNumber) {
-            return getDetectedBlobsForFrame(frameNumber);
-        };
-        io.getMergeGroupsForFrame = [this](int frameNumber) {
-            return getMergeGroupsForFrame(frameNumber);
-        };
-        io.getTipBaseline = [this](int id) {
-            return getTipBaseline(id);
-        };
-        io.setDetectedBlobForFrame = [this](int frameNumber, int id,
-                                            const Tracking::DetectedBlob& blob) {
-            setDetectedBlobForFrame(frameNumber, id, blob);
-        };
-        io.recordTipFeatureSample = [this](int id, float curvatureMagnitude, float width) {
-            recordTipFeatureSample(id, curvatureMagnitude, width);
-        };
-        io.recordBodyLengthSample = [this](int id, float length) {
-            recordBodyLengthSample(id, length);
-        };
-        io.setCenterlineDebugFrame = [this](const Debug::CenterlineFrameDebug& record) {
-            setCenterlineDebugFrame(record);
-        };
-
-        io.getCenterlineDebugFrame = [this](int id, int frameNumber, Debug::CenterlineFrameDebug& out) {
-            if (!m_debugStore) return false;
-            QMutexLocker locker(m_sharedStorageMutex.data());
-            return m_debugStore->getCenterlineFrame(id, frameNumber, out);
-        };
+        Centerline::CenterlineFrameIo& io = sharedIo;
 
         // ── Passes 1-2: clean islands and two-sided contact bridges ────────
         Centerline::TrackPassConfig passConfig;
@@ -932,7 +967,7 @@ void CenterlineWorker::doWork()
         std::sort(netSwapped.begin(), netSwapped.end());
         emit headTailSwapEvent(wormId, netSwapped);
 
-        // ── Pass 4: flag what could not be settled ───────────────────────
+        // ── Flag single-worm frames that could not be settled ────────────
         QSet<int> reviewFrames;
         for (const auto& [frame, reason] : continuity.review) reviewFrames.insert(frame);
         for (size_t c = 0; c < continuity.chains.size(); ++c) {
@@ -945,9 +980,6 @@ void CenterlineWorker::doWork()
                 reviewFrames.insert(f);
             }
         }
-        QList<int> sortedReviewFrames(reviewFrames.begin(), reviewFrames.end());
-        std::sort(sortedReviewFrames.begin(), sortedReviewFrames.end());
-        emit centerlineReviewEvent(wormId, sortedReviewFrames);
 
         if (m_smoothCenterline) {
             smoothMidpointsAndRelaxCenterlines(
@@ -956,8 +988,41 @@ void CenterlineWorker::doWork()
                 effectiveSgHalfWindow(), nPts, m_snakeParams);
         }
 
+        if (m_estimateMergedCenterlines) {
+            pendingReviewByWorm[wormId] = reviewFrames;
+        } else {
+            QList<int> sortedReviewFrames(reviewFrames.begin(), reviewFrames.end());
+            std::sort(sortedReviewFrames.begin(), sortedReviewFrames.end());
+            emit centerlineReviewEvent(wormId, sortedReviewFrames);
+        }
+
         ++processedWorms;
-        emit progress(processedWorms * 100 / totalWorms);
+        const int maxPerWormPct = m_estimateMergedCenterlines ? 85 : 100;
+        emit progress(processedWorms * maxPerWormPct / totalWorms);
+    }
+
+    // ── Pass 4 (opt-in): multi-worm merge centerline estimation ──────────
+    if (m_estimateMergedCenterlines) {
+        Centerline::MergePassConfig mergeCfg;
+        mergeCfg.nPts = nPts;
+        mergeCfg.fps = m_fps;
+        const Centerline::MergePassResult mergeResult =
+            Centerline::resolveMergedCenterlines(mergeWormInfos, sharedIo, mergeCfg);
+        for (const QString& line : mergeResult.log) {
+            YAWT_INFO(lcCoreCenterlineWorker) << line;
+        }
+        for (const auto& [wid, entries] : mergeResult.reviewByWorm) {
+            for (const auto& [frame, reason] : entries) {
+                (void)reason;
+                pendingReviewByWorm[wid].insert(frame);
+            }
+        }
+        for (const auto& [wid, reviewFrames] : pendingReviewByWorm) {
+            QList<int> sortedReviewFrames(reviewFrames.begin(), reviewFrames.end());
+            std::sort(sortedReviewFrames.begin(), sortedReviewFrames.end());
+            emit centerlineReviewEvent(wid, sortedReviewFrames);
+        }
+        emit progress(100);
     }
 
     emit finished();

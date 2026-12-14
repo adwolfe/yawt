@@ -103,6 +103,7 @@ set(LIB_SOURCES
     src/core/centerlinegeometry.cpp
     src/core/centerlineroutes.cpp
     src/core/centerlinetrack.cpp
+    src/core/centerlinemerge.cpp
     src/core/wormfacing.cpp
     src/core/appcontroller.cpp
 
@@ -186,6 +187,7 @@ set(HEADERS
     src/core/centerlinegeometry.h
     src/core/centerlineroutes.h
     src/core/centerlinetrack.h
+    src/core/centerlinemerge.h
     src/core/wormfacing.h
     src/core/appcontroller.h
 

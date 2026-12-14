@@ -606,11 +606,14 @@ SpanMetrics scoreSpan(const RunResult& res,
             if (static_cast<int>(cl.points.size()) != expectedPts) {
                 ++sm.badPointCount;
             }
-            if (spacingRatio(cl.points) > 2.5f) {
+            const float sr = spacingRatio(cl.points);
+            if (sr > 2.5f) {
                 ++sm.spacingSpikes;
+                std::cout << "    [SPIKE] w" << wid << " f=" << f << " sr=" << sr << "\n";
             }
             if (hasHairpinFold(cl.points)) {
                 ++sm.hairpinFolds;
+                std::cout << "    [FOLD ] w" << wid << " f=" << f << "\n";
             }
             const float imf = inMaskFraction(cl.points, bm);
             sumInMask += imf;
@@ -962,9 +965,16 @@ int main(int argc, char* argv[])
         int totalReal2WormSpans = 0;
         int totalReal2WormFrames = 0;
         int totalReal2WormResolvedFrames = 0;
+        double weightedMaskCov = 0.0;
+        double weightedInMask = 0.0;
+        double weightedLenErr = 0.0;
         int totalDegenerateSpans = 0;
+        int totalDegenerateResolved = 0;
         int totalMultiWorm3PlusSpans = 0;
         int totalHygieneViolations = 0;
+        int totalBadPts = 0;
+        int totalSpikes = 0;
+        int totalFolds = 0;
         int totalQualityViolations = 0;
         int featuredFound = 0;
 
@@ -1001,15 +1011,22 @@ int main(int argc, char* argv[])
                 const SpanMetrics sm = scoreSpan(onRun, sp, baselines, expectedPts);
 
                 totalQualityViolations += sm.qualityViolations;
+                totalBadPts += sm.badPointCount;
+                totalSpikes += sm.spacingSpikes;
+                totalFolds += sm.hairpinFolds;
                 totalHygieneViolations += sm.badPointCount + sm.spacingSpikes + sm.hairpinFolds;
 
                 if (sp.wormIds.size() == 2) {
                     if (sm.degenerateArea) {
                         ++totalDegenerateSpans;
+                        totalDegenerateResolved += sm.fullyResolvedFrames;
                     } else {
                         ++totalReal2WormSpans;
                         totalReal2WormFrames += sm.totalFrames;
                         totalReal2WormResolvedFrames += sm.fullyResolvedFrames;
+                        weightedMaskCov += sm.meanMaskCoverage * sm.fullyResolvedFrames;
+                        weightedInMask += sm.meanInMaskFrac * sm.fullyResolvedFrames;
+                        weightedLenErr += sm.meanRelLenErr * sm.fullyResolvedFrames;
                     }
                 } else {
                     ++totalMultiWorm3PlusSpans;
@@ -1024,6 +1041,26 @@ int main(int argc, char* argv[])
                         std::abs(sp.fEnd() - fc.approxEnd) <= 3) {
                         matched = &fc;
                         ++featuredFound;
+                        if (fc.degenerateGuard) {
+                            require(sm.fullyResolvedFrames == 0,
+                                    std::string(fc.label) + ": degenerate ROI-edge merge must not be resolved");
+                        } else if (sp.wormIds.size() == 2) {
+                            const std::string lbl(fc.label);
+                            require(sm.fullyResolvedFrames == sm.totalFrames,
+                                    lbl + ": expected 100% resolved frames");
+                            require(sm.meanInMaskFrac >= 0.96f,
+                                    lbl + ": low in-mask fraction");
+                            require(sm.meanRelLenErr <= 0.08f,
+                                    lbl + ": length error too high");
+                            if (lbl == "Tip->T-Contact" || lbl == "Tip->Hole-Loop" ||
+                                lbl == "4-Tip X-Crossing" || lbl == "Pure Tip-to-Tip (Long)" ||
+                                lbl == "Extra-Fat Parallel->T") {
+                                require(sm.meanMaskCoverage >= 0.85f,
+                                        lbl + ": union mask coverage below 0.85");
+                                require(sm.entryMaxTipJumpNorm <= 0.22f && sm.exitMaxTipJumpNorm <= 0.25f,
+                                        lbl + ": boundary anchor continuity jump too large");
+                            }
+                        }
                         break;
                     }
                 }
@@ -1064,20 +1101,45 @@ int main(int argc, char* argv[])
             }
         }
 
+        const double aggMaskCov = totalReal2WormResolvedFrames > 0
+                                      ? (weightedMaskCov / totalReal2WormResolvedFrames)
+                                      : 0.0;
+        const double aggInMask = totalReal2WormResolvedFrames > 0
+                                     ? (weightedInMask / totalReal2WormResolvedFrames)
+                                     : 0.0;
+        const double aggLenErr = totalReal2WormResolvedFrames > 0
+                                     ? (weightedLenErr / totalReal2WormResolvedFrames)
+                                     : 0.0;
+
         std::cout << "\n--- Aggregate Merge Benchmark ---\n"
                   << "  real 2-worm spans     : " << totalReal2WormSpans
                   << " (" << totalReal2WormResolvedFrames << "/" << totalReal2WormFrames << " frames resolved)\n"
-                  << "  degenerate area spans : " << totalDegenerateSpans << "\n"
+                  << "  mean mask coverage    : " << aggMaskCov << "\n"
+                  << "  mean in-mask fraction : " << aggInMask << "\n"
+                  << "  mean rel length error : " << aggLenErr << "\n"
+                  << "  degenerate area spans : " << totalDegenerateSpans
+                  << " (resolved=" << totalDegenerateResolved << ")\n"
                   << "  3+ worm spans         : " << totalMultiWorm3PlusSpans << "\n"
                   << "  featured cases matched: " << featuredFound << "/" << featuredCases.size() << "\n"
-                  << "  hygiene violations    : " << totalHygieneViolations << "\n"
+                  << "  hygiene violations    : " << totalHygieneViolations
+                  << " (badPts=" << totalBadPts
+                  << ", spikes=" << totalSpikes
+                  << ", folds=" << totalFolds << ")\n"
                   << "  quality violations    : " << totalQualityViolations << "\n";
 
-        // Phase M0 structural & contract invariants:
+        // Phase M0 + M1 structural, contract & quality invariants:
         require(totalReal2WormSpans >= 30,
                 "Expected at least 30 real 2-worm merge spans across test datasets");
-        require(totalDegenerateSpans >= 1,
-                "Expected at least 1 degenerate ROI-edge guard span");
+        require(totalReal2WormResolvedFrames == totalReal2WormFrames,
+                "Expected all real 2-worm merge frames to resolve");
+        require(totalDegenerateSpans >= 1 && totalDegenerateResolved == 0,
+                "Degenerate ROI-edge false merges must remain skipped");
+        require(aggMaskCov >= 0.85,
+                "Aggregate 2-worm union mask coverage dropped below 0.85");
+        require(aggInMask >= 0.98,
+                "Aggregate 2-worm in-mask fraction dropped below 0.98");
+        require(aggLenErr <= 0.06,
+                "Aggregate 2-worm relative length error exceeded 6%");
         require(featuredFound == static_cast<int>(featuredCases.size()),
                 "Not all featured real merge cases were matched (" +
                     std::to_string(featuredFound) + "/" + std::to_string(featuredCases.size()) + ")");
