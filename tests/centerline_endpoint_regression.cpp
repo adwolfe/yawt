@@ -4,6 +4,7 @@
 #include "core/centerlinetrack.h"
 #include "core/centerlineworker.h"
 #include "data/trackingdatastorage.h"
+#include "data/wormsjsoncodec.h"
 #include "debug/debugdatastore.h"
 #include "debug/debugexporter.h"
 #include <QCoreApplication>
@@ -242,6 +243,83 @@ int main(int argc, char** argv) {
                     "smoothBridgedCenterline distorted arc length");
             require(totalAbsTurn(jagged) < 0.5f * jaggedTurn,
                     "smoothBridgedCenterline did not reduce interior stair-stepping");
+        }
+        // Phase 3: propagateAcrossWeakLinks must prioritize higher-margin bridges
+        // over earlier low-margin coin flips.
+        {
+            std::map<int, Tracking::DetectedBlob> linkBlobs;
+            for (int f = 0; f < 3; ++f) {
+                Tracking::DetectedBlob b = blob;
+                b.centerline.points = {{0.f, 0.f}, {10.f, 0.f}};
+                b.centerline.tipCandidates = {{{0.f, 0.f}}, {{10.f, 0.f}}};
+                b.centerline.headTipIdx = 0;
+                b.centerline.tailTipIdx = 1;
+                b.centerline.topology = Tracking::TopologyState::Clean;
+                linkBlobs[f] = b;
+            }
+            Centerline::CenterlineFrameIo linkIo = io;
+            linkIo.getDetectedBlobsForFrame = [&](int f) {
+                QMap<int, Tracking::DetectedBlob> out;
+                if (linkBlobs.count(f)) out.insert(1, linkBlobs[f]);
+                return out;
+            };
+            linkIo.setDetectedBlobForFrame = [&](int f, int, const auto& b) { linkBlobs[f] = b; };
+            Centerline::TrackPassResult tr;
+            tr.chains = {{0}, {1}, {2}};
+            // Earlier link (0->1) has tiny margin 0.2 and requests reversal;
+            // later link (1->2) has much higher margin 3.5 and agrees (reversed=false).
+            tr.weakLinks = {
+                {0, 1, true,  0.2f},
+                {1, 2, false, 3.5f},
+            };
+            std::vector<bool> decided = {true, false, true};
+            std::vector<bool> flipped = {false, false, false};
+            const QList<int> swapped = Centerline::propagateAcrossWeakLinks(linkIo, 1, tr, decided, flipped);
+            require(decided[1] && !flipped[1] && swapped.isEmpty(),
+                    "propagateAcrossWeakLinks followed low-margin coin flip instead of stronger bridge");
+        }
+        // Phase 3: tangential motion names a short (<5 s) translating worm chain correctly.
+        {
+            TrackingDataStorage motionStorage;
+            TableItems::AnnotationItem item;
+            item.id = 1;
+            item.type = TableItems::ItemType::Worm;
+            item.frameOfSelection = 0;
+            item.initialCentroid = QPointF(40, 60);
+            item.initialBoundingBox = QRectF(10, 45, 60, 30);
+            WormsJson::Document doc;
+            doc.items.append(item);
+            // Translate a clean ellipse steadily to the right (+x) over 10 frames at 4 fps (2.5 s).
+            for (int f = 0; f < 10; ++f) {
+                const int cx = 45 + f * 4;
+                cv::Mat m = cv::Mat::zeros(120, 180, CV_8U);
+                cv::ellipse(m, {cx, 60}, {22, 5}, 0, 0, 360, cv::Scalar(255), -1);
+                std::vector<std::vector<cv::Point>> ctrs;
+                cv::findContours(m, ctrs, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_NONE);
+                Tracking::DetectedBlob b;
+                b.isValid = true;
+                b.contourPoints = ctrs.front();
+                b.centroid = QPointF(cx, 60);
+                b.boundingBox = QRectF(cx - 22, 55, 44, 10);
+                b.area = cv::contourArea(ctrs.front());
+                doc.blobsByFrame[f][1] = b;
+                Tracking::TrackPoint tp;
+                tp.frameNumber = f;
+                tp.position = cv::Point2f(static_cast<float>(cx), 60.f);
+                tp.quality = Tracking::TrackPointQuality::Single;
+                doc.tracks[1].push_back(tp);
+            }
+            motionStorage.applyWormsDocument(std::move(doc));
+            CenterlineWorker worker(&motionStorage);
+            worker.setFps(4.0);
+            worker.setSmoothCenterline(false);
+            worker.doWork();
+            const auto blobs5 = motionStorage.getDetectedBlobsForFrame(5);
+            require(blobs5.contains(1) && blobs5[1].centerline.points.size() >= 2,
+                    "short motion fixture failed to compute centerline");
+            // Worm moves in +x, so head (front) must have larger x than tail (back).
+            require(blobs5[1].centerline.points.front().x > blobs5[1].centerline.points.back().x,
+                    "tangential motion failed to orient a 2.5 s worm chain toward its leading head");
         }
         if (argc > 1) {
             TrackingDataStorage storage;

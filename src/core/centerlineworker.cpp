@@ -81,21 +81,23 @@ std::map<int, Tracking::DetectedBlob> loadChainBlobs(Centerline::CenterlineFrame
 
 } // namespace
 
-// Motion: over consecutive clean frames, the centroid should move toward the
-// head more often than toward the tail. A chain needs kWindowSeconds of clean
-// frames; one whose steps are split between directions by more than
-// maxReversalFraction (reversal bouts) is left undecided.
+// Motion: over consecutive clean frames, a crawling worm advances tangentially
+// along its own body curve toward the head (even when bent in a C/S/U posture).
+// Accumulate distance-weighted tangential advance along interior centerline
+// vertices; gate by at least 1 s of clean frames, meaningful net travel
+// (>= 0.5 body lengths), and minority direction <= maxReversalFraction.
 static QList<int> refineChainsByMotion(Centerline::CenterlineFrameIo& io,
                                        int wormId,
                                        const std::map<int, cv::Point2f>& centroids,
                                        const std::vector<std::vector<int>>& chains,
                                        double fps,
+                                       float refLength,
                                        float maxReversalFraction,
                                        std::vector<ChainDecision>& decisions)
 {
     QList<int> flipped;
-    static constexpr double kWindowSeconds = 5.0;
-    const int minFrames = std::max(3, static_cast<int>(fps * kWindowSeconds));
+    static constexpr double kMinChainSeconds = 1.0;
+    const int minFrames = std::max(3, static_cast<int>(std::lround(fps * kMinChainSeconds)));
     const std::map<int, Tracking::DetectedBlob> store = loadChainBlobs(io, wormId, chains);
 
     for (size_t c = 0; c < chains.size(); ++c) {
@@ -105,59 +107,109 @@ static QList<int> refineChainsByMotion(Centerline::CenterlineFrameIo& io,
                                       .arg(clean.size()).arg(minFrames);
             continue;
         }
-        float fwd = 0.f, rev = 0.f;
+        float chainLen = refLength;
+        if (chainLen <= 1e-3f) {
+            std::vector<float> lens;
+            lens.reserve(clean.size());
+            for (const CleanFrame& cf : clean) {
+                lens.push_back(Centerline::arcLength(cf.blob->centerline.points));
+            }
+            std::nth_element(lens.begin(), lens.begin() + lens.size() / 2, lens.end());
+            chainLen = std::max(10.f, lens[lens.size() / 2]);
+        }
+        const float minStepPx = std::max(0.25f, 0.008f * chainLen);
+        float fwdDist = 0.f, revDist = 0.f;
         for (size_t i = 1; i < clean.size(); ++i) {
             if (clean[i].frame != clean[i - 1].frame + 1) continue;
-            const cv::Point2f motion = clean[i].centroid - clean[i - 1].centroid;
-            const float mLen = std::hypot(motion.x, motion.y);
-            if (mLen < 0.5f) continue;
-            const auto& pts = clean[i - 1].blob->centerline.points;
-            const cv::Point2f axis = pts.front() - pts.back();
-            const float aLen = std::hypot(axis.x, axis.y);
-            if (aLen < 2.f) continue;
-            const float align = (motion.x * axis.x + motion.y * axis.y) / (mLen * aLen);
-            if (align >= 0.f) fwd += align; else rev -= align;
+            const auto& prevPts = clean[i - 1].blob->centerline.points;
+            const auto& curPts  = clean[i].blob->centerline.points;
+            float tanStep = 0.f;
+            if (prevPts.size() == curPts.size() && prevPts.size() >= 4) {
+                // Tangential crawling velocity averaged along the body interior:
+                // forward tangent at k points from k+1 toward k-1 (toward front=head).
+                float sumTan = 0.f;
+                int count = 0;
+                for (size_t k = 1; k + 1 < prevPts.size(); ++k) {
+                    const cv::Point2f tang = prevPts[k - 1] - prevPts[k + 1];
+                    const float tLen = std::hypot(tang.x, tang.y);
+                    if (tLen < 1e-3f) continue;
+                    const cv::Point2f disp = curPts[k] - prevPts[k];
+                    sumTan += (disp.x * tang.x + disp.y * tang.y) / tLen;
+                    ++count;
+                }
+                if (count > 0) tanStep = sumTan / static_cast<float>(count);
+            } else {
+                const cv::Point2f motion = clean[i].centroid - clean[i - 1].centroid;
+                const cv::Point2f axis = prevPts.front() - prevPts.back();
+                const float aLen = std::hypot(axis.x, axis.y);
+                if (aLen >= 2.f) {
+                    tanStep = (motion.x * axis.x + motion.y * axis.y) / aLen;
+                }
+            }
+            if (std::abs(tanStep) < minStepPx) continue;
+            if (tanStep > 0.f) fwdDist += tanStep; else revDist -= tanStep;
         }
-        const float total = fwd + rev;
-        const float minority = total > 1e-6f ? std::min(fwd, rev) / total : 0.f;
-        if (total <= 1e-6f) {
-            decisions[c].notes << QStringLiteral("motion: no usable steps");
+        const float totalDist = fwdDist + revDist;
+        const float minTravelPx = 0.5f * chainLen;
+        if (totalDist < minTravelPx) {
+            decisions[c].notes << QStringLiteral("motion: travel %1 px < %2 px (0.5 L)")
+                                      .arg(totalDist, 0, 'f', 1).arg(minTravelPx, 0, 'f', 1);
             continue;
         }
-        if (minority > maxReversalFraction) {
+        const float minority = std::min(fwdDist, revDist) / totalDist;
+        const float netDist = std::abs(fwdDist - revDist);
+        const int longChainMinFrames = std::max(minFrames, static_cast<int>(std::lround(fps * 5.0)));
+        // Long chains (>= 5 s with >= 3 L travel and >= 1.5 L net progress) often
+        // contain normal chemotaxis reversal bouts (25-35%); allow a slightly wider
+        // minority ceiling when cumulative forward dominance is overwhelming.
+        const float effectiveMaxRev =
+            (static_cast<int>(clean.size()) >= longChainMinFrames &&
+             totalDist >= 3.0f * chainLen &&
+             netDist >= 1.5f * chainLen)
+                ? std::max(maxReversalFraction, 0.38f)
+                : maxReversalFraction;
+        if (minority > effectiveMaxRev) {
             decisions[c].notes << QStringLiteral("motion: reversal fraction %1 > %2")
-                                      .arg(minority, 0, 'f', 2).arg(maxReversalFraction, 0, 'f', 2);
+                                      .arg(minority, 0, 'f', 2).arg(effectiveMaxRev, 0, 'f', 2);
             continue;
         }
         decisions[c].decided = true;
-        const bool flip = fwd < rev;
+        const bool flip = fwdDist < revDist;
         decisions[c].flipped = flip;
         if (flip) flipChain(io, wormId, chains[c], QStringLiteral("motion: chain's back end leads"), flipped);
         YAWT_INFO(lcCoreCenterlineWorker)
-            << QStringLiteral("Worm %1 chain [%2–%3] (%4 clean frames): motion score=%5 reversalFrac=%6 flip=%7")
+            << QStringLiteral("Worm %1 chain [%2–%3] (%4 clean frames): motion net=%5 px travel=%6 px reversalFrac=%7 flip=%8")
                    .arg(wormId).arg(chains[c].front()).arg(chains[c].back()).arg(clean.size())
-                   .arg(fwd - rev, 0, 'f', 3).arg(minority, 0, 'f', 3).arg(flip ? "yes" : "no");
+                   .arg(fwdDist - revDist, 0, 'f', 1).arg(totalDist, 0, 'f', 1)
+                   .arg(minority, 0, 'f', 3).arg(flip ? "yes" : "no");
     }
     return flipped;
 }
 
-// ── Geometry-based head/tail naming ─────────────────────────────────────────
+// ── Geometry & foraging-based head/tail naming ──────────────────────────────
 //
-// Three tip statistics per frame:
+// Five per-tip statistics:
 //   A – contour asymmetry at the tip apex (head tends to be more symmetric)
 //   B – local centerline curvature variance near the tip (head is more flexible)
 //   C – |signed tip curvature| from TipCandidate
+//   D – local perpendicular tip width/taper (blunter head vs tapered tail)
+//   E – lateral tip sweep / foraging amplitude perpendicular to body axis
+//       relative to body midpoint on consecutive clean frames
 //
-// Cohen's d (threshold 0.4, min 15 frames) over the chains motion already named
-// selects which statistics distinguish this worm's head from its tail; each
-// chain motion left undecided is then named by a majority vote of those
-// statistics over its clean frames.
+// Cohen's d (threshold 0.35, min 15 frames) over motion-decided chains selects
+// which statistics distinguish this worm's head from its tail; undecided chains
+// are then scored by a Cohen's-d-weighted standardized difference so stronger
+// discriminators outweigh marginal ones and ties are avoided.
 
 struct TipGeomFeatures {
-    float asymmetry = 0.f;
-    float curvVar   = 0.f;
-    float curvature = 0.f;
-    bool  valid     = false;
+    float asymmetry    = 0.f;
+    float curvVar      = 0.f;
+    float curvature    = 0.f;
+    float width        = 0.f;
+    float lateralSweep = 0.f;
+    bool  hasSweep     = false;
+    cv::Point2f bodyAxis{0.f, 0.f};
+    bool  valid        = false;
 };
 
 static TipGeomFeatures computeTipGeomFeatures(
@@ -175,8 +227,9 @@ static TipGeomFeatures computeTipGeomFeatures(
     const auto& contour = blob.contourPoints;
     const int   N      = static_cast<int>(contour.size());
 
-    // Feature C
+    // Features C & D
     result.curvature = std::abs(blob.centerline.tipCandidates[tipIdx].curvature);
+    result.width     = blob.centerline.tipCandidates[tipIdx].width;
 
     // Inward body axis from tip (averaged over a few points to smooth noise)
     cv::Point2f bodyAxis;
@@ -190,6 +243,7 @@ static TipGeomFeatures computeTipGeomFeatures(
     if (axisLen < 1.f) return result;
     bodyAxis.x /= axisLen;
     bodyAxis.y /= axisLen;
+    result.bodyAxis = bodyAxis;
 
     // Feature A: contour asymmetry – sample K arc-length-spaced points on each
     // side of the tip apex so the measurement is invariant to CHAIN_APPROX_SIMPLE
@@ -287,33 +341,62 @@ static QList<int> refineChainsByGeometry(Centerline::CenterlineFrameIo& io,
                                          std::vector<ChainDecision>& decisions)
 {
     QList<int> flipped;
-    static constexpr double kMinSegSeconds  = 2.0;
-    const int minSegFrames = std::max(3, static_cast<int>(fps * kMinSegSeconds));
+    static constexpr double kMinSegSeconds  = 1.0;
+    const int minSegFrames = std::max(3, static_cast<int>(std::lround(fps * kMinSegSeconds)));
     static constexpr int   kMinSamples      = 15;
-    static constexpr float kCohensThreshold = 0.4f;
+    static constexpr float kCohensThreshold = 0.40f;
+    static constexpr float kMinWeightedScore = 0.25f;
     const std::map<int, Tracking::DetectedBlob> store = loadChainBlobs(io, wormId, chains);
 
     struct FrameGeom { TipGeomFeatures head, tail; };
     std::vector<std::vector<FrameGeom>> perChain(chains.size());
     for (size_t c = 0; c < chains.size(); ++c) {
-        for (const CleanFrame& cf : cleanFramesOf(chains[c], store, centroids)) {
+        const std::vector<CleanFrame> clean = cleanFramesOf(chains[c], store, centroids);
+        for (size_t i = 0; i < clean.size(); ++i) {
+            const CleanFrame& cf = clean[i];
             FrameGeom fg{computeTipGeomFeatures(*cf.blob, cf.blob->centerline.headTipIdx, true),
                          computeTipGeomFeatures(*cf.blob, cf.blob->centerline.tailTipIdx, false)};
-            if (fg.head.valid && fg.tail.valid) perChain[c].push_back(fg);
+            if (!fg.head.valid || !fg.tail.valid) continue;
+            // Feature E: lateral tip sweep (foraging) relative to body midpoint
+            // perpendicular to the tip's local inward body axis.
+            if (i > 0 && clean[i].frame == clean[i - 1].frame + 1) {
+                const auto& prevCl = clean[i - 1].blob->centerline.points;
+                const auto& curCl  = cf.blob->centerline.points;
+                const cv::Point2f midDelta =
+                    curCl[curCl.size() / 2] - prevCl[prevCl.size() / 2];
+                auto lateralOf = [&](const cv::Point2f& prevTip,
+                                     const cv::Point2f& curTip,
+                                     const cv::Point2f& axis) {
+                    const cv::Point2f rel = (curTip - prevTip) - midDelta;
+                    const float along = rel.x * axis.x + rel.y * axis.y;
+                    const cv::Point2f perp = rel - along * axis;
+                    return std::hypot(perp.x, perp.y);
+                };
+                fg.head.lateralSweep = lateralOf(prevCl.front(), curCl.front(), fg.head.bodyAxis);
+                fg.tail.lateralSweep = lateralOf(prevCl.back(), curCl.back(), fg.tail.bodyAxis);
+                fg.head.hasSweep = fg.tail.hasSweep = true;
+            }
+            perChain[c].push_back(fg);
         }
     }
 
     // Learn which statistics separate head from tail on chains motion named;
-    // fall back to every chain when motion named none.
+    // fall back to every chain only when motion named none.
     bool anyDecided = false;
     for (const auto& d : decisions) anyDecided |= d.decided;
-    std::vector<float> headA, tailA, headB, tailB, headC, tailC;
+    std::vector<float> headA, tailA, headB, tailB, headC, tailC, headD, tailD, headE, tailE;
     for (size_t c = 0; c < chains.size(); ++c) {
         if (anyDecided && !decisions[c].decided) continue;
         for (const FrameGeom& fg : perChain[c]) {
             headA.push_back(fg.head.asymmetry);  tailA.push_back(fg.tail.asymmetry);
             headB.push_back(fg.head.curvVar);    tailB.push_back(fg.tail.curvVar);
             headC.push_back(fg.head.curvature);  tailC.push_back(fg.tail.curvature);
+            if (fg.head.width > 0.f && fg.tail.width > 0.f) {
+                headD.push_back(fg.head.width);  tailD.push_back(fg.tail.width);
+            }
+            if (fg.head.hasSweep && fg.tail.hasSweep) {
+                headE.push_back(fg.head.lateralSweep); tailE.push_back(fg.tail.lateralSweep);
+            }
         }
     }
     if (static_cast<int>(headA.size()) < kMinSamples) {
@@ -323,8 +406,14 @@ static QList<int> refineChainsByGeometry(Centerline::CenterlineFrameIo& io,
         return flipped;
     }
 
-    auto cohensD = [](const std::vector<float>& h, const std::vector<float>& t) -> float {
-        if (h.size() < 2 || t.size() < 2) return 0.f;
+    struct FeatureStat {
+        float d = 0.f;
+        float pooledStd = 0.f;
+        bool sig = false;
+    };
+    auto computeStat = [&](const std::vector<float>& h, const std::vector<float>& t) -> FeatureStat {
+        FeatureStat st;
+        if (static_cast<int>(h.size()) < kMinSamples || h.size() != t.size()) return st;
         float mH = 0.f, mT = 0.f;
         for (float v : h) mH += v;
         for (float v : t) mT += v;
@@ -333,20 +422,24 @@ static QList<int> refineChainsByGeometry(Centerline::CenterlineFrameIo& io,
         for (float v : h) vH += (v - mH) * (v - mH);
         for (float v : t) vT += (v - mT) * (v - mT);
         vH /= (h.size() - 1); vT /= (t.size() - 1);
-        const float pooled = std::sqrt((vH + vT) / 2.f);
-        return pooled < 1e-9f ? 0.f : (mH - mT) / pooled;
+        st.pooledStd = std::sqrt((vH + vT) / 2.f);
+        if (st.pooledStd >= 1e-9f) {
+            st.d = (mH - mT) / st.pooledStd;
+            st.sig = std::abs(st.d) >= kCohensThreshold;
+        }
+        return st;
     };
-    const float dA = cohensD(headA, tailA);
-    const float dB = cohensD(headB, tailB);
-    const float dC = cohensD(headC, tailC);
-    const bool sigA = std::abs(dA) >= kCohensThreshold;
-    const bool sigB = std::abs(dB) >= kCohensThreshold;
-    const bool sigC = std::abs(dC) >= kCohensThreshold;
+    const FeatureStat statA = computeStat(headA, tailA);
+    const FeatureStat statB = computeStat(headB, tailB);
+    const FeatureStat statC = computeStat(headC, tailC);
+    const FeatureStat statD = computeStat(headD, tailD);
+    const FeatureStat statE = computeStat(headE, tailE);
     YAWT_INFO(lcCoreCenterlineWorker)
-        << QStringLiteral("Worm %1 geometry: Cohen's d  A=%2  B=%3  C=%4  (threshold ±%5, n=%6)")
-               .arg(wormId).arg(dA, 0, 'f', 3).arg(dB, 0, 'f', 3).arg(dC, 0, 'f', 3)
+        << QStringLiteral("Worm %1 geometry: Cohen's d  A=%2  B=%3  C=%4  D(width)=%5  E(sweep)=%6  (threshold ±%7, n=%8)")
+               .arg(wormId).arg(statA.d, 0, 'f', 3).arg(statB.d, 0, 'f', 3).arg(statC.d, 0, 'f', 3)
+               .arg(statD.d, 0, 'f', 3).arg(statE.d, 0, 'f', 3)
                .arg(kCohensThreshold, 0, 'f', 2).arg(headA.size());
-    if (!sigA && !sigB && !sigC) {
+    if (!statA.sig && !statB.sig && !statC.sig && !statD.sig && !statE.sig) {
         for (auto& d : decisions)
             if (!d.decided) d.notes << QStringLiteral("geometry: no statistic separates head from tail");
         return flipped;
@@ -364,27 +457,53 @@ static QList<int> refineChainsByGeometry(Centerline::CenterlineFrameIo& io,
                                       .arg(seg.size()).arg(minSegFrames);
             continue;
         }
-        int voteFlip = 0, voteKeep = 0;
-        auto vote = [&](bool sig, float d, auto headOf, auto tailOf) {
-            if (!sig) return;
+        float weightedScore = 0.f;
+        int usedFeatures = 0;
+        auto scoreFeature = [&](const FeatureStat& st, auto pred, auto headOf, auto tailOf) {
+            if (!st.sig || st.pooledStd < 1e-9f) return;
             std::vector<float> hv, tv;
-            for (const FrameGeom& fg : seg) { hv.push_back(headOf(fg)); tv.push_back(tailOf(fg)); }
-            if ((median(hv) - median(tv)) * d < 0.f) ++voteFlip; else ++voteKeep;
+            for (const FrameGeom& fg : seg) {
+                if (!pred(fg)) continue;
+                hv.push_back(headOf(fg));
+                tv.push_back(tailOf(fg));
+            }
+            if (static_cast<int>(hv.size()) < 2) return;
+            const float z = std::clamp((median(hv) - median(tv)) / st.pooledStd, -3.f, 3.f);
+            weightedScore += st.d * z;
+            ++usedFeatures;
         };
-        vote(sigA, dA, [](const FrameGeom& f) { return f.head.asymmetry; }, [](const FrameGeom& f) { return f.tail.asymmetry; });
-        vote(sigB, dB, [](const FrameGeom& f) { return f.head.curvVar; }, [](const FrameGeom& f) { return f.tail.curvVar; });
-        vote(sigC, dC, [](const FrameGeom& f) { return f.head.curvature; }, [](const FrameGeom& f) { return f.tail.curvature; });
-        if (voteFlip == voteKeep) {
-            decisions[c].notes << QStringLiteral("geometry: tied vote %1-%2").arg(voteFlip).arg(voteKeep);
+        const auto always = [](const FrameGeom&) { return true; };
+        scoreFeature(statA, always,
+                     [](const FrameGeom& f) { return f.head.asymmetry; },
+                     [](const FrameGeom& f) { return f.tail.asymmetry; });
+        scoreFeature(statB, always,
+                     [](const FrameGeom& f) { return f.head.curvVar; },
+                     [](const FrameGeom& f) { return f.tail.curvVar; });
+        scoreFeature(statC, always,
+                     [](const FrameGeom& f) { return f.head.curvature; },
+                     [](const FrameGeom& f) { return f.tail.curvature; });
+        scoreFeature(statD,
+                     [](const FrameGeom& f) { return f.head.width > 0.f && f.tail.width > 0.f; },
+                     [](const FrameGeom& f) { return f.head.width; },
+                     [](const FrameGeom& f) { return f.tail.width; });
+        scoreFeature(statE,
+                     [](const FrameGeom& f) { return f.head.hasSweep && f.tail.hasSweep; },
+                     [](const FrameGeom& f) { return f.head.lateralSweep; },
+                     [](const FrameGeom& f) { return f.tail.lateralSweep; });
+        if (usedFeatures == 0 || std::abs(weightedScore) < kMinWeightedScore) {
+            decisions[c].notes << QStringLiteral("geometry: inconclusive weighted score %1")
+                                      .arg(weightedScore, 0, 'f', 2);
             continue;
         }
+        const bool flip = weightedScore < 0.f;
         decisions[c].decided = true;
-        decisions[c].flipped = voteFlip > voteKeep;
-        if (voteFlip > voteKeep)
+        decisions[c].flipped = flip;
+        if (flip)
             flipChain(io, wormId, chains[c], QStringLiteral("geometry: tip statistics favour the other end"), flipped);
         YAWT_INFO(lcCoreCenterlineWorker)
-            << QStringLiteral("Worm %1 chain [%2–%3]: geometry voteFlip=%4 voteKeep=%5")
-                   .arg(wormId).arg(chains[c].front()).arg(chains[c].back()).arg(voteFlip).arg(voteKeep);
+            << QStringLiteral("Worm %1 chain [%2–%3]: geometry score=%4 features=%5 flip=%6")
+                   .arg(wormId).arg(chains[c].front()).arg(chains[c].back())
+                   .arg(weightedScore, 0, 'f', 2).arg(usedFeatures).arg(flip ? "yes" : "no");
     }
     return flipped;
 }
@@ -763,9 +882,9 @@ void CenterlineWorker::doWork()
         std::map<int, cv::Point2f> centroids;
         for (const Tracking::TrackPoint& tp : sortedPoints)
             centroids[tp.frameNumber] = tp.position;
-        // Direct evidence first; then continuity across weak bridges carries a
-        // decided chain's naming to its undecided neighbours before geometry
-        // is consulted, and again afterwards.
+        // Direct evidence first (motion, then geometry/foraging trained solely on
+        // motion-decided chains); only after direct evidence is exhausted do we
+        // propagate across weak bridges in descending-margin order.
         std::vector<ChainDecision> decisions(continuity.chains.size());
         auto propagate = [&]() {
             std::vector<bool> decided(decisions.size()), flipped(decisions.size());
@@ -783,15 +902,14 @@ void CenterlineWorker::doWork()
             return frames;
         };
         QList<int> motionSwapped = refineChainsByMotion(
-            io, wormId, centroids, continuity.chains, m_fps, m_maxReversalFraction, decisions);
+            io, wormId, centroids, continuity.chains, m_fps, refLength, m_maxReversalFraction, decisions);
         std::sort(motionSwapped.begin(), motionSwapped.end());
         emit headTailMotionSwapEvent(wormId, motionSwapped);
-        QList<int> linkSwapped = propagate();
         QList<int> geoSwapped = refineChainsByGeometry(
             io, wormId, centroids, continuity.chains, m_fps, decisions);
         std::sort(geoSwapped.begin(), geoSwapped.end());
         emit headTailGeometrySwapEvent(wormId, geoSwapped);
-        linkSwapped += propagate();
+        QList<int> linkSwapped = propagate();
 
         // XOR: a frame flipped an even number of times is unchanged.
         QSet<int> netSet;

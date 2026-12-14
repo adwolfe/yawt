@@ -162,15 +162,22 @@ check on the two tips.
 ## Naming and review (per worm, after the bridges)
 
 1. **Motion per chain** (`refineChainsByMotion`). Over consecutive clean frames of a chain,
-   the centroid should move toward the head. A chain needs five seconds of clean frames and
-   no more than `maxReversalFraction` of its steps against the majority; otherwise it is
-   left undecided. A decided chain is flipped as a unit, contact frames included.
-2. **Continuity across weak links** (`propagateAcrossWeakLinks`). An undecided chain next to
-   a decided one follows the weak bridge's best guess.
-3. **Geometry per chain** (`refineChainsByGeometry`). Tip statistics (Cohen's d) learned on
-   chains motion named decide the chains still undecided; continuity is then propagated again.
-   Flips from all three are XORed into `headTailSwapEvent` and written as `SWAP` in
-   `<basename>_headtail_swaps.xlsx`.
+   interior centerline displacements are projected onto the local forward body tangent so
+   crawling along curved postures is measured accurately. A chain needs at least one second
+   of clean frames, cumulative tangential travel of at least 0.5 body lengths, and minority
+   direction fraction within `maxReversalFraction` (relaxed to 0.38 for long chains ≥ 5 s
+   with ≥ 3 body lengths travel and ≥ 1.5 body lengths net progress); otherwise it is left
+   undecided. A decided chain is flipped as a unit, contact frames included.
+2. **Geometry & foraging per chain** (`refineChainsByGeometry`). Five per-tip statistics
+   (contour asymmetry, near-tip centerline curvature variance, tip curvature magnitude, tip
+   width/taper, and lateral tip foraging sweep relative to body midpoint) are calibrated via
+   Cohen's *d* strictly on motion-decided chains (before weak bridges run). Undecided chains
+   with ≥ 1 s of clean frames are scored by a Cohen's *d*-weighted standardized difference.
+3. **Continuity across weak links** (`propagateAcrossWeakLinks`). Any remaining undecided
+   chain inherits orientation from decided neighbours across weak bridges in descending
+   margin order (strongest bridge path first).
+   Flips from all three are XORed into `headTailSwapEvent` (sorted ascending) and written as
+   `SWAP` in `<basename>_headtail_swaps.xlsx`.
 4. **Review flags.** Frames from weak bridges, skipped or unresolved bridge frames, bridge
    frames with a high cost, and chains nothing could name get `BlobCenterline::needsReview`
    with a reason (saved in `worms.json`), `REVIEW` in the head/tail workbook, a count in the

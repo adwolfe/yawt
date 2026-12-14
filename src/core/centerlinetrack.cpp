@@ -329,26 +329,39 @@ QList<int> propagateAcrossWeakLinks(CenterlineFrameIo& io, int wormId,
                                     std::vector<bool>& flipped)
 {
     QList<int> frames;
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (const ChainLink& link : continuity.weakLinks) {
-            const int l = link.leftChain, r = link.rightChain;
+    // Sort weak links by descending margin (with deterministic tie-break) so
+    // each undecided chain inherits orientation from its strongest bridge path
+    // rather than an arbitrary low-margin neighbor that happens to appear earlier.
+    std::vector<ChainLink> links = continuity.weakLinks;
+    std::sort(links.begin(), links.end(), [](const ChainLink& a, const ChainLink& b) {
+        if (a.margin != b.margin) return a.margin > b.margin;
+        if (a.leftChain != b.leftChain) return a.leftChain < b.leftChain;
+        return a.rightChain < b.rightChain;
+    });
+
+    while (true) {
+        int bestIdx = -1;
+        for (int i = 0; i < static_cast<int>(links.size()); ++i) {
+            const int l = links[i].leftChain, r = links[i].rightChain;
             if (l < 0 || r < 0 || decided[l] == decided[r]) continue;
-            const int from = decided[l] ? l : r, to = decided[l] ? r : l;
-            const bool wantFlip = flipped[from] != link.reversed;
-            if (flipped[to] != wantFlip) {
-                for (int f : continuity.chains[to]) {
-                    reverseStoredFrame(io, wormId, f,
-                        QStringLiteral("continuity: follows neighbouring chain across a weak bridge (margin %1)")
-                            .arg(link.margin, 0, 'f', 1));
-                    frames.append(f);
-                }
-                flipped[to] = wantFlip;
-            }
-            decided[to] = true;
-            changed = true;
+            bestIdx = i;
+            break; // links is already sorted by descending margin
         }
+        if (bestIdx < 0) break;
+        const ChainLink& link = links[bestIdx];
+        const int l = link.leftChain, r = link.rightChain;
+        const int from = decided[l] ? l : r, to = decided[l] ? r : l;
+        const bool wantFlip = flipped[from] != link.reversed;
+        if (flipped[to] != wantFlip) {
+            for (int f : continuity.chains[to]) {
+                reverseStoredFrame(io, wormId, f,
+                    QStringLiteral("continuity: follows neighbouring chain across a weak bridge (margin %1)")
+                        .arg(link.margin, 0, 'f', 1));
+                frames.append(f);
+            }
+            flipped[to] = wantFlip;
+        }
+        decided[to] = true;
     }
     return frames;
 }

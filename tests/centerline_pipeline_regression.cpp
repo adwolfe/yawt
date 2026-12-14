@@ -369,7 +369,9 @@ void verifyExactRepeatability(const RunOutput& a, const RunOutput& b, const std:
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
-    QLoggingCategory::setFilterRules(QStringLiteral("yawt.*=false"));
+    if (!qEnvironmentVariableIsSet("QT_LOGGING_RULES")) {
+        QLoggingCategory::setFilterRules(QStringLiteral("yawt.*=false"));
+    }
 
     try {
         const QString repoRoot = findRepoRoot();
@@ -490,11 +492,12 @@ int main(int argc, char** argv)
                   << " unnamed=" << grandReview.unnamedChain
                   << " other=" << grandReview.other << "]\n";
 
-        // Regression ceilings (tightened in Phase 2; tighten further in Phase 3).
+        // Regression ceilings (tightened in Phase 2 and Phase 3).
         require(grandClean >= 6000, "unexpectedly low clean centerline count across test videos");
         require(grandUnresolved <= 45, "unresolved self-crossed frame count regressed above ceiling");
         require(grandSpikes == 0, "clean centerline spacing spikes regressed above 0");
         require(grandFolds <= 2, "clean centerline hairpin folds regressed above ceiling");
+        require(grandRevPct <= 32.0, "aggregate facing reverse fraction regressed above 32%");
         require(grandReview.total <= 450, "flagged-for-review frame count regressed above ceiling");
 
         std::cout << "Centerline pipeline real-video regression passed\n";
