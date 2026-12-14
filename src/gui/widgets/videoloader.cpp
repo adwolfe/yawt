@@ -1202,7 +1202,16 @@ void VideoLoader::paintEvent(QPaintEvent* event) {
             // Different fills make head/tail orientation legible at a glance and
             // the centroid distinguishes the centerline-derived center from the
             // blob centroid (which can be inside the hole of a coiled worm).
-            const qreal endpointRadius = CENTERLINE_LINE_WIDTH * 1.4;
+            // When the worm is large enough on screen, enlarge the endpoint dots
+            // slightly and render crisp H/T labels inside them; hide labels when
+            // zoomed far out so tiny worms don't become cluttered.
+            qreal screenCenterlineLength = 0.0;
+            for (int i = 1; i < centerlinePolyline.size(); ++i) {
+                screenCenterlineLength +=
+                    QLineF(centerlinePolyline.at(i - 1), centerlinePolyline.at(i)).length();
+            }
+            const bool showTipLabels = (screenCenterlineLength >= 24.0);
+            const qreal endpointRadius = showTipLabels ? 7.0 : (CENTERLINE_LINE_WIDTH * 1.4);
             const qreal centroidRadius = CENTERLINE_LINE_WIDTH * 1.1;
             const bool previewSwapped =
                 m_hasPendingHeadTailSwapPreview &&
@@ -1225,6 +1234,23 @@ void VideoLoader::paintEvent(QPaintEvent* event) {
             painter.drawEllipse(nosePoint, tipDrawRadius, tipDrawRadius);
             painter.setBrush(QColor(0xD0, 0xB8, 0xE0));  // tail
             painter.drawEllipse(tailPoint, tipDrawRadius, tipDrawRadius);
+
+            if (showTipLabels) {
+                painter.save();
+                QFont labelFont = painter.font();
+                labelFont.setBold(true);
+                labelFont.setPixelSize(9);
+                painter.setFont(labelFont);
+                painter.setPen(QColor(0x11, 0x11, 0x11));
+                const auto drawTipLabel = [&](const QPointF& pt, const QString& letter) {
+                    const QRectF box(pt.x() - tipDrawRadius, pt.y() - tipDrawRadius,
+                                     tipDrawRadius * 2.0, tipDrawRadius * 2.0);
+                    painter.drawText(box, Qt::AlignCenter, letter);
+                };
+                drawTipLabel(nosePoint, QStringLiteral("H"));
+                drawTipLabel(tailPoint, QStringLiteral("T"));
+                painter.restore();
+            }
 
             painter.setPen(dotPen);
             painter.setBrush(QColor(255, 255, 0));   // yellow = centerline-centroid
