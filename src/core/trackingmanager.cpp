@@ -335,6 +335,7 @@ void TrackingManager::startFullTrackingProcess(
     }
     m_isTrackingRunning = true;
     m_cancelRequested = false;
+    m_lastCenterlinePassRan = false;
     m_videoProcessingOverallProgress = 0;
     m_finishedTrackersCount = 0;
     m_expectedTrackersToFinish = 0;
@@ -1750,6 +1751,7 @@ void TrackingManager::startCenterlineComputation() {
         return;
     }
     m_isPostProcessing = true;
+    m_lastCenterlinePassRan = false;
     if (!m_centerlineEnabled || !m_storage) {
         emit trackingStatusUpdate("Centerline computation skipped. Preparing results...");
         beginFinalization();
@@ -1862,6 +1864,7 @@ void TrackingManager::startCenterlineComputation() {
 void TrackingManager::handleCenterlineFinished() {
     if (m_totalCenterlineWorkers == 0) return;
     m_totalCenterlineWorkers = 0;
+    m_lastCenterlinePassRan = true;
     emit trackingStatusUpdate("Centerline computation complete. Preparing results...");
     beginFinalization();
 }

@@ -624,6 +624,11 @@ int AppController::currentKeyFrame() const
     return m_manager ? m_manager->currentKeyFrame() : -1;
 }
 
+bool AppController::lastCenterlinePassRan() const
+{
+    return m_manager ? m_manager->lastCenterlinePassRan() : false;
+}
+
 void AppController::rerunCenterline(const Centerline::CenterlineSnakeParams& params)
 {
     if (!m_manager) {
@@ -631,6 +636,7 @@ void AppController::rerunCenterline(const Centerline::CenterlineSnakeParams& par
         return;
     }
     m_snakeParams = params;
+    m_manager->setCenterlineEnabled(true);
     m_manager->setCenterlineSnakeParams(params);
     m_manager->startCenterlineComputation();
 }

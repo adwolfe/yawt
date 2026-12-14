@@ -122,6 +122,7 @@ public:
      */
     void setCenterlineSnakeParams(const Centerline::CenterlineSnakeParams& params);
     void setCenterlineEnabled(bool enabled);
+    bool lastCenterlinePassRan() const { return m_lastCenterlinePassRan; }
     void setSkipMergedFrames(bool skip);
     void setSmoothCenterline(bool smooth);
     void setMaxReversalFraction(float fraction);
@@ -363,6 +364,7 @@ private:
     // setCenterlineSnakeParams(); applied to the worker right before doWork().
     Centerline::CenterlineSnakeParams m_centerlineSnakeParams;
     bool m_centerlineEnabled = true;
+    bool m_lastCenterlinePassRan = false;
     bool m_skipMergedFrames = false;
     bool m_smoothCenterline = true;
     float m_maxReversalFraction = 0.25f;

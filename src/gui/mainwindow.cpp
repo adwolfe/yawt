@@ -2648,6 +2648,13 @@ void MainWindow::onDebugCenterlineFinished()
         ui->videoLoader->update();
     }
 
+    if (ui->videoLoader && m_appController && m_appController->lastCenterlinePassRan()) {
+        ui->videoLoader->setViewModeOption(VideoLoader::ViewModeOption::Centerlines, true);
+        if (ui->miniLoader) {
+            ui->miniLoader->update();
+        }
+    }
+
 }
 
 void MainWindow::runDebugExport(bool silent)

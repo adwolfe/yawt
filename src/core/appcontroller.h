@@ -168,6 +168,7 @@ public:
     QString currentRunDirectory() const;
     QString currentVideoPath() const;
     int currentKeyFrame() const;
+    bool lastCenterlinePassRan() const;
 
     /**
      * @brief Re-run the post-tracking centerline computation with the given params.
