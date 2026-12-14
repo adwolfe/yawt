@@ -2,6 +2,7 @@
 #include "core/centerlineprocessor.h"
 #include "core/centerlineroutes.h"
 #include "core/centerlinetrack.h"
+#include "core/centerlineworker.h"
 #include "data/trackingdatastorage.h"
 #include "debug/debugdatastore.h"
 #include "debug/debugexporter.h"
@@ -180,6 +181,67 @@ int main(int argc, char** argv) {
             Centerline::processTrackContinuity(liveCtx, liveIo, cfg);
             require(liveBaseline.lengthSamples >= 30, "Pass 1 did not accumulate baseline samples");
             require(pass2BaselineReadsWithSamples > 0, "Pass 2 never read the post-Pass-1 TipFeatureBaseline");
+        }
+        // Phase 2: FPS-aware Savitzky-Golay half-window scaling + explicit override.
+        {
+            TrackingDataStorage dummyStorage;
+            CenterlineWorker worker(&dummyStorage);
+            worker.setFps(3.75);
+            require(worker.effectiveSgHalfWindow() == 2, "low-FPS SG half-window should clamp to minimum effective h=2");
+            worker.setFps(25.0);
+            require(worker.effectiveSgHalfWindow() == 3, "25 fps SG half-window should be 3 (~0.28 s)");
+            worker.setFps(60.0);
+            require(worker.effectiveSgHalfWindow() == 8, "60 fps SG half-window should scale to 8 (~0.28 s)");
+            worker.setSgHalfWindow(5);
+            require(worker.effectiveSgHalfWindow() == 5, "explicit setSgHalfWindow override failed");
+        }
+        // Phase 2: 0-tip closed ring with no hints seeds a forced node at the DT maximum.
+        {
+            cv::Mat ringMask = cv::Mat::zeros(100, 100, CV_8U);
+            cv::circle(ringMask, {50, 50}, 18, cv::Scalar(255), 5);
+            // Thicken one side of the ring to emulate overlapping head/tail.
+            cv::circle(ringMask, {68, 50}, 6, cv::Scalar(255), -1);
+            cv::Mat ringDt;
+            cv::distanceTransform(ringMask, ringDt, cv::DIST_L2, 3);
+            const auto ringGraph = Centerline::buildSkeletonGraph(ringMask);
+            require(ringGraph.endpointIndices.empty(), "ring fixture should have 0 skeleton endpoints");
+            Centerline::RouteSelectionInput ringIn;
+            ringIn.graph = &ringGraph;
+            ringIn.distTransform = ringDt;
+            ringIn.localBounds = cv::Rect(0, 0, 100, 100);
+            ringIn.bodyLength = 113.f; // ~2*pi*18
+            ringIn.nPoints = 20;
+            const auto ringRoutes = Centerline::enumerateSelfCrossedRoutes(ringIn);
+            require(!ringRoutes.options.empty(), "0-tip ring DT-max forced node failed to produce a valid route");
+        }
+        // Phase 2: smoothBridgedCenterline removes 1-px stair-stepping while pinning ends and preserving length.
+        {
+            std::vector<cv::Point2f> jagged = cl.points;
+            for (size_t i = 2; i + 2 < jagged.size(); ++i) {
+                jagged[i].y += (i % 2 == 0) ? 0.8f : -0.8f;
+            }
+            const cv::Point2f origFront = jagged.front();
+            const cv::Point2f origBack = jagged.back();
+            const float origLen = Centerline::arcLength(jagged);
+            auto totalAbsTurn = [](const std::vector<cv::Point2f>& pts) {
+                float sum = 0.f;
+                for (size_t i = 2; i < pts.size(); ++i) {
+                    const cv::Point2f v1 = pts[i - 1] - pts[i - 2];
+                    const cv::Point2f v2 = pts[i] - pts[i - 1];
+                    sum += std::abs(std::atan2(v1.x * v2.y - v1.y * v2.x, v1.x * v2.x + v1.y * v2.y));
+                }
+                return sum;
+            };
+            const float jaggedTurn = totalAbsTurn(jagged);
+            require(Centerline::smoothBridgedCenterline(blob, jagged, context.nPts, {}),
+                    "smoothBridgedCenterline failed on valid bridged polyline");
+            require(same(jagged.front(), origFront) && same(jagged.back(), origBack),
+                    "smoothBridgedCenterline moved pinned endpoints");
+            const float smoothedLen = Centerline::arcLength(jagged);
+            require(smoothedLen >= 0.94f * origLen && smoothedLen <= 1.06f * origLen,
+                    "smoothBridgedCenterline distorted arc length");
+            require(totalAbsTurn(jagged) < 0.5f * jaggedTurn,
+                    "smoothBridgedCenterline did not reduce interior stair-stepping");
         }
         if (argc > 1) {
             TrackingDataStorage storage;

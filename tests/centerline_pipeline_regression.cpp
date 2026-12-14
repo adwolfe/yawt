@@ -94,6 +94,7 @@ struct WormScore {
     int lostWithCenterline = 0;
     int badPointCount = 0;
     int spacingSpikes = 0;
+    int cleanFolds = 0;
     float maxSpacingRatio = 1.f;
     float medianCleanLength = 0.f;
     float medianSelfCrossedLength = 0.f;
@@ -137,6 +138,20 @@ float spacingRatio(const std::vector<cv::Point2f>& pts)
         return std::numeric_limits<float>::infinity();
     }
     return maxSeg / minSeg;
+}
+
+bool hasHairpinFold(const std::vector<cv::Point2f>& pts)
+{
+    for (size_t i = 1; i + 1 < pts.size(); ++i) {
+        const cv::Point2f v1 = pts[i] - pts[i - 1];
+        const cv::Point2f v2 = pts[i + 1] - pts[i];
+        const float l1 = std::hypot(v1.x, v1.y);
+        const float l2 = std::hypot(v2.x, v2.y);
+        if (l1 < 1e-4f || l2 < 1e-4f) return true;
+        const float cosA = (v1.x * v2.x + v1.y * v2.y) / (l1 * l2);
+        if (cosA < -0.25f) return true; // >104 deg sharp reversal in a single step
+    }
+    return false;
 }
 
 WormsJson::Document loadStrippedDocument(const QString& wormsJsonPath)
@@ -260,6 +275,9 @@ RunOutput runCenterlinePipeline(const WormsJson::Document& strippedDoc,
                     if (sr > 1.5f) {
                         ++ws.spacingSpikes;
                     }
+                    if (hasHairpinFold(cl.points)) {
+                        ++ws.cleanFolds;
+                    }
                 }
             } else if (cl.topology == Tracking::TopologyState::SelfCrossed) {
                 ++ws.selfCrossedFrames;
@@ -377,6 +395,7 @@ int main(int argc, char** argv)
         int grandResolved = 0;
         int grandUnresolved = 0;
         int grandSpikes = 0;
+        int grandFolds = 0;
         int grandForward = 0;
         int grandReverse = 0;
         ReviewBreakdown grandReview;
@@ -405,6 +424,7 @@ int main(int argc, char** argv)
                 grandResolved += ws.selfCrossedResolved;
                 grandUnresolved += ws.selfCrossedUnresolved;
                 grandSpikes += ws.spacingSpikes;
+                grandFolds += ws.cleanFolds;
                 grandForward += ws.forwardFrames;
                 grandReverse += ws.reverseFrames;
                 grandReview.total += ws.review.total;
@@ -423,6 +443,7 @@ int main(int argc, char** argv)
                           << " len=" << ws.medianCleanLength
                           << "/" << ws.medianSelfCrossedLength
                           << " spikes=" << ws.spacingSpikes
+                          << " folds=" << ws.cleanFolds
                           << " rev=" << (ws.reverseFraction * 100.0) << "%"
                           << " review=" << ws.review.total
                           << " [margin=" << ws.review.lowMargin
@@ -459,6 +480,7 @@ int main(int argc, char** argv)
                   << " resolved=" << grandResolved
                   << " unresolved=" << grandUnresolved
                   << " spikes=" << grandSpikes
+                  << " folds=" << grandFolds
                   << " rev=" << grandRevPct << "%"
                   << " review=" << grandReview.total
                   << " [margin=" << grandReview.lowMargin
@@ -468,10 +490,12 @@ int main(int argc, char** argv)
                   << " unnamed=" << grandReview.unnamedChain
                   << " other=" << grandReview.other << "]\n";
 
-        // Regression ceilings (tighten as Phase 2 and Phase 3 improve real-video quality).
+        // Regression ceilings (tightened in Phase 2; tighten further in Phase 3).
         require(grandClean >= 6000, "unexpectedly low clean centerline count across test videos");
-        require(grandUnresolved <= 50, "unresolved self-crossed frame count regressed above ceiling");
-        require(grandReview.total <= 500, "flagged-for-review frame count regressed above ceiling");
+        require(grandUnresolved <= 45, "unresolved self-crossed frame count regressed above ceiling");
+        require(grandSpikes == 0, "clean centerline spacing spikes regressed above 0");
+        require(grandFolds <= 2, "clean centerline hairpin folds regressed above ceiling");
+        require(grandReview.total <= 450, "flagged-for-review frame count regressed above ceiling");
 
         std::cout << "Centerline pipeline real-video regression passed\n";
         return 0;

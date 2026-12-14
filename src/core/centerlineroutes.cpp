@@ -285,10 +285,11 @@ RouteEnumeration enumerateSelfCrossedRoutes(const RouteSelectionInput& input)
     std::vector<cv::Point2f> hints = input.hintPoints;
     for (const RolePrediction* role : {&input.head, &input.tail})
         if (role->valid) hints.push_back(role->position);
+    const float forcedMinSep = std::max(kForcedNodeMinSeparation, 0.08f * L);
     for (const cv::Point2f& hint : hints) {
         bool explained = false;
         for (int e : endpointPixels)
-            explained |= cv::norm(video(e) - hint) <= kForcedNodeMinSeparation;
+            explained |= cv::norm(video(e) - hint) <= forcedMinSep;
         if (explained) continue;
         int nearest = -1;
         float best = std::numeric_limits<float>::max();
@@ -299,6 +300,29 @@ RouteEnumeration enumerateSelfCrossedRoutes(const RouteSelectionInput& input)
         if (nearest >= 0 && best <= 0.5f * L &&
             std::find(forcedPixels.begin(), forcedPixels.end(), nearest) == forcedPixels.end())
             forcedPixels.push_back(nearest);
+    }
+    // On a 0-tip closed ring, also seed a candidate cut/start node at the
+    // thickest skeleton pixel (DT maximum) where head and tail overlap, so
+    // rings that translate away from static anchor hints still find a route.
+    if (endpointPixels.empty() && !input.distTransform.empty()) {
+        int dtMaxIdx = -1;
+        float dtMaxVal = -1.f;
+        for (int i = 0; i < static_cast<int>(graph.points.size()); ++i) {
+            const cv::Point& p = graph.points[i];
+            if (p.y < 0 || p.y >= input.distTransform.rows ||
+                p.x < 0 || p.x >= input.distTransform.cols) continue;
+            const float d = input.distTransform.at<float>(p.y, p.x);
+            if (d > dtMaxVal) {
+                dtMaxVal = d;
+                dtMaxIdx = i;
+            }
+        }
+        if (dtMaxIdx >= 0) {
+            bool nearExisting = false;
+            for (int f : forcedPixels)
+                nearExisting |= cv::norm(video(f) - video(dtMaxIdx)) <= forcedMinSep;
+            if (!nearExisting) forcedPixels.push_back(dtMaxIdx);
+        }
     }
     const RouteGraph rg = buildRouteGraph(graph, forcedPixels);
 

@@ -56,9 +56,12 @@ public:
     // When enabled, applies a Savitzky-Golay (degree-2) filter across frames to
     // guide centerline midpoints, then re-relaxes each affected centerline while
     // keeping the detected head/tail positions pinned.
-    // halfWindow is the number of frames on each side of the kernel (default 3 → 7-frame window).
+    // By default the window scales with FPS (~0.28 s, clamped to half-window [2, 15]);
+    // setSgHalfWindow() overrides this with an explicit half-window in frames.
     void setSmoothCenterline(bool smooth);
     void setSgHalfWindow(int halfWindow);
+    void setSgWindowSeconds(double seconds);
+    int effectiveSgHalfWindow() const;
 
 public slots:
     void doWork();
@@ -96,7 +99,8 @@ private:
     double m_fps = 25.0;
     float m_maxReversalFraction = 0.25f;
     bool m_smoothCenterline = true;
-    int m_sgHalfWindow = 3;
+    double m_sgWindowSeconds = 0.28;
+    int m_sgHalfWindowOverride = -1;
     QSharedPointer<QMutex> m_sharedStorageMutex;
 };
 

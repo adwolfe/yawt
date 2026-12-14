@@ -92,6 +92,9 @@ EndpointResult detectEndpoints(const Tracking::DetectedBlob& blob,
     }
 
     // (d) ── Outer-contour signed curvature + local maxima ─────────────────
+    // Measure curvature and local-max neighborhoods by contour arc length
+    // rather than raw vertex index so results are invariant to OpenCV's
+    // CHAIN_APPROX_SIMPLE vertex compression and scale with worm thickness.
     const std::vector<cv::Point>& contour = blob.contourPoints;
     const int nContour = static_cast<int>(contour.size());
     std::vector<cv::Point2f> contourLocal;
@@ -101,13 +104,35 @@ EndpointResult detectEndpoints(const Tracking::DetectedBlob& blob,
                                   static_cast<float>(p.y - r.localBounds.y));
     }
 
-    constexpr int kCurvatureWindow = 5;
-    const int k = std::max(2, kCurvatureWindow);
+    std::vector<float> contourCumArc(nContour + 1, 0.f);
+    for (int i = 0; i < nContour; ++i) {
+        const cv::Point2f d = contourLocal[(i + 1) % nContour] - contourLocal[i];
+        contourCumArc[i + 1] = contourCumArc[i] + std::hypot(d.x, d.y);
+    }
+    const float contourPerimeter = contourCumArc.back();
+    auto sampleContourAtArc = [&](float s) -> cv::Point2f {
+        if (contourPerimeter <= 1e-4f) return contourLocal.front();
+        s = std::fmod(s, contourPerimeter);
+        if (s < 0.f) s += contourPerimeter;
+        auto it = std::upper_bound(contourCumArc.begin(), contourCumArc.end() - 1, s);
+        const int idx = std::clamp(static_cast<int>(std::distance(contourCumArc.begin(), it)) - 1,
+                                   0, nContour - 1);
+        const float segLen = contourCumArc[idx + 1] - contourCumArc[idx];
+        const float t = (segLen > 1e-6f) ? (s - contourCumArc[idx]) / segLen : 0.f;
+        const cv::Point2f& p0 = contourLocal[idx];
+        const cv::Point2f& p1 = contourLocal[(idx + 1) % nContour];
+        return p0 + t * (p1 - p0);
+    };
+
+    double maxDtVal = 0.0;
+    cv::minMaxLoc(r.distTransform, nullptr, &maxDtVal);
+    const float curvArcStep = std::clamp(0.6f * static_cast<float>(maxDtVal), 4.5f, 10.0f);
     std::vector<float> curvature(nContour, 0.f);
     for (int i = 0; i < nContour; ++i) {
-        const cv::Point2f& a = contourLocal[(i - k + nContour) % nContour];
+        const float s = contourCumArc[i];
+        const cv::Point2f a = sampleContourAtArc(s - curvArcStep);
         const cv::Point2f& b = contourLocal[i];
-        const cv::Point2f& c = contourLocal[(i + k) % nContour];
+        const cv::Point2f c = sampleContourAtArc(s + curvArcStep);
         const cv::Point2f v1 = b - a;
         const cv::Point2f v2 = c - b;
         const float cross = v1.x * v2.y - v1.y * v2.x;
@@ -124,14 +149,25 @@ EndpointResult detectEndpoints(const Tracking::DetectedBlob& blob,
 
     std::vector<int> curvaturePeakIdx;
     curvaturePeakIdx.reserve(8);
+    auto cyclicArcDist = [&](int i, int j) -> float {
+        const float raw = std::abs(contourCumArc[i] - contourCumArc[j]);
+        return std::min(raw, contourPerimeter - raw);
+    };
     for (int i = 0; i < nContour; ++i) {
         const float mag = std::abs(curvature[i]);
         if (mag < curvFloor) continue;
         bool isLocalMax = true;
-        for (int d = -k; d <= k; ++d) {
-            if (d == 0) continue;
-            const int j = (i + d + nContour) % nContour;
-            if (std::abs(curvature[j]) > mag) { isLocalMax = false; break; }
+        for (int step = 1; step < nContour; ++step) {
+            const int jPlus = (i + step) % nContour;
+            if (cyclicArcDist(i, jPlus) > curvArcStep) break;
+            if (std::abs(curvature[jPlus]) > mag) { isLocalMax = false; break; }
+        }
+        if (isLocalMax) {
+            for (int step = 1; step < nContour; ++step) {
+                const int jMinus = (i - step + nContour) % nContour;
+                if (cyclicArcDist(i, jMinus) > curvArcStep) break;
+                if (std::abs(curvature[jMinus]) > mag) { isLocalMax = false; break; }
+            }
         }
         if (isLocalMax) curvaturePeakIdx.push_back(i);
     }
@@ -156,11 +192,11 @@ EndpointResult detectEndpoints(const Tracking::DetectedBlob& blob,
     };
 
     auto widthAt = [&](const cv::Point2f& tipLocal, int contourIdx) -> float {
-        const int nC = static_cast<int>(contourLocal.size());
-        if (nC < 4) return 0.f;
-        const int tangentK = 3;
-        const cv::Point2f& a = contourLocal[(contourIdx - tangentK + nC) % nC];
-        const cv::Point2f& c = contourLocal[(contourIdx + tangentK) % nC];
+        if (nContour < 4 || contourPerimeter <= 1e-4f) return 0.f;
+        const float tangentArc = std::clamp(0.4f * static_cast<float>(maxDtVal), 3.0f, 6.0f);
+        const float s = contourCumArc[contourIdx];
+        const cv::Point2f a = sampleContourAtArc(s - tangentArc);
+        const cv::Point2f c = sampleContourAtArc(s + tangentArc);
         cv::Point2f tangent = c - a;
         const float tNorm = std::hypot(tangent.x, tangent.y);
         if (tNorm < 1e-3f) return 0.f;
@@ -945,11 +981,22 @@ static bool refineSnakeCore(const Tracking::DetectedBlob& blob,
     gy /= static_cast<float>(gradScale);
 
     auto sampleGradient = [&](const cv::Point2f& video) -> cv::Point2f {
-        const int lx = std::clamp(static_cast<int>(std::lround(video.x - bounds.x)),
-                                  0, gx.cols - 1);
-        const int ly = std::clamp(static_cast<int>(std::lround(video.y - bounds.y)),
-                                  0, gx.rows - 1);
-        return cv::Point2f(gx.at<float>(ly, lx), gy.at<float>(ly, lx));
+        const float fx = std::clamp(video.x - static_cast<float>(bounds.x),
+                                    0.f, static_cast<float>(gx.cols - 1));
+        const float fy = std::clamp(video.y - static_cast<float>(bounds.y),
+                                    0.f, static_cast<float>(gx.rows - 1));
+        const int x0 = static_cast<int>(std::floor(fx));
+        const int y0 = static_cast<int>(std::floor(fy));
+        const int x1 = std::min(x0 + 1, gx.cols - 1);
+        const int y1 = std::min(y0 + 1, gx.rows - 1);
+        const float tx = fx - static_cast<float>(x0);
+        const float ty = fy - static_cast<float>(y0);
+        auto bilerp = [&](const cv::Mat& m) -> float {
+            const float top = m.at<float>(y0, x0) * (1.f - tx) + m.at<float>(y0, x1) * tx;
+            const float bot = m.at<float>(y1, x0) * (1.f - tx) + m.at<float>(y1, x1) * tx;
+            return top * (1.f - ty) + bot * ty;
+        };
+        return cv::Point2f(bilerp(gx), bilerp(gy));
     };
     auto isInsideMask = [&](const cv::Point2f& video) -> bool {
         const int lx = static_cast<int>(std::lround(video.x - bounds.x));
@@ -969,6 +1016,12 @@ static bool refineSnakeCore(const Tracking::DetectedBlob& blob,
     const float lambda = static_cast<float>(params.lambda);
     const float tau    = static_cast<float>(std::max(1e-3, params.stepSize));
     const int n = static_cast<int>(v.size());
+    const float initArc = arcLen(v);
+    const float avgSegLen = (n > 1 && initArc > 1e-3f)
+        ? (initArc / static_cast<float>(n - 1)) : 1.f;
+    // Cap per-iteration displacement so vertices cannot leapfrog neighbors on
+    // short or narrow blobs (e.g., worms truncated at the frame boundary).
+    const float maxStep = std::clamp(0.35f * avgSegLen, 0.15f, 1.0f);
 
     std::vector<cv::Point2f> next(v.size());
     for (int iter = 0; iter < std::max(1, params.iterations); ++iter) {
@@ -981,7 +1034,16 @@ static bool refineSnakeCore(const Tracking::DetectedBlob& blob,
             if (i >= 2 && i <= n - 3) {
                 rig = v[i - 2] - 4.f * v[i - 1] + 6.f * v[i] - 4.f * v[i + 1] + v[i + 2];
             }
-            const cv::Point2f img = sampleGradient(v[i]);
+            cv::Point2f img = sampleGradient(v[i]);
+            // Project the DT-ridge force onto the local curve normal so it centers
+            // the polyline on the medial axis without sliding vertices longitudinally
+            // toward thicker body regions (which caused bunching and hairline folds).
+            cv::Point2f tang = v[i + 1] - v[i - 1];
+            const float tLen = std::hypot(tang.x, tang.y);
+            if (tLen > 1e-4f) {
+                tang *= (1.f / tLen);
+                img -= (img.x * tang.x + img.y * tang.y) * tang;
+            }
             cv::Point2f force = alpha * tens - beta * rig + lambda * img;
             if (midpointTarget && i == n / 2) {
                 // Keep the trace midpoint near its temporally smoothed position
@@ -989,9 +1051,26 @@ static bool refineSnakeCore(const Tracking::DetectedBlob& blob,
                 constexpr float kMidpointGuideWeight = 1.0f;
                 force += kMidpointGuideWeight * (*midpointTarget - v[i]);
             }
-            cv::Point2f candidate = v[i] + tau * force;
+            cv::Point2f delta = tau * force;
+            const float stepLen = std::hypot(delta.x, delta.y);
+            if (stepLen > maxStep) {
+                delta *= (maxStep / stepLen);
+            }
+            cv::Point2f candidate = v[i] + delta;
             if (!isInsideMask(candidate)) {
-                candidate = nearestContourPoint(blob.contourPoints, candidate);
+                if (isInsideMask(v[i])) {
+                    // Back off along the step direction rather than jumping to a
+                    // potentially distant CHAIN_APPROX_SIMPLE contour vertex.
+                    float lo = 0.f, hi = 1.f;
+                    for (int b = 0; b < 4; ++b) {
+                        const float mid = 0.5f * (lo + hi);
+                        if (isInsideMask(v[i] + mid * delta)) lo = mid;
+                        else hi = mid;
+                    }
+                    candidate = v[i] + lo * delta;
+                } else {
+                    candidate = nearestContourPoint(blob.contourPoints, candidate);
+                }
             }
             next[i] = candidate;
         }
@@ -1801,6 +1880,78 @@ bool relaxCenterlineToSmoothedMidpoint(Tracking::DetectedBlob& blob,
         return false;
 
     blob.centerline.points.assign(centerline.begin(), centerline.end());
+    return true;
+}
+
+bool smoothBridgedCenterline(const Tracking::DetectedBlob& blob,
+                             std::vector<cv::Point2f>& points,
+                             int nPoints,
+                             const CenterlineSnakeParams& params)
+{
+    if (!params.enabled || blob.contourPoints.empty() || points.size() < 4) return false;
+    cv::Mat mask;
+    cv::Rect bounds;
+    if (!buildSnakeMask(blob, mask, bounds)) return false;
+
+    const float origLen = arcLen(points);
+    if (origLen <= 1e-3f) return false;
+
+    auto isInsideMask = [&](const cv::Point2f& video) -> bool {
+        const int lx = static_cast<int>(std::lround(video.x - bounds.x));
+        const int ly = static_cast<int>(std::lround(video.y - bounds.y));
+        if (lx < 0 || ly < 0 || lx >= mask.cols || ly >= mask.rows) return false;
+        return mask.at<uchar>(ly, lx) != 0;
+    };
+
+    std::vector<cv::Point2f> candidate = points;
+    if (static_cast<int>(candidate.size()) != nPoints) {
+        candidate = resample(candidate, nPoints);
+    }
+    const cv::Point2f pinH = candidate.front();
+    const cv::Point2f pinT = candidate.back();
+    const int n = static_cast<int>(candidate.size());
+
+    // Pass A: non-shrinking Taubin smoothing (shrink + inflate pair) to remove
+    // 1-px Guo-Hall stair-stepping and junction kinks without shrinking loops.
+    constexpr int kTaubinPasses = 4;
+    constexpr float kLambda = 0.33f;
+    constexpr float kMu     = -0.34f;
+    std::vector<cv::Point2f> next(n);
+    auto taubinStep = [&](float weight) {
+        next.front() = pinH;
+        next.back()  = pinT;
+        for (int i = 1; i < n - 1; ++i) {
+            const cv::Point2f lap = 0.5f * (candidate[i - 1] + candidate[i + 1]) - candidate[i];
+            const cv::Point2f moved = candidate[i] + weight * lap;
+            next[i] = isInsideMask(moved) ? moved : candidate[i];
+        }
+        candidate.swap(next);
+    };
+    for (int pass = 0; pass < kTaubinPasses; ++pass) {
+        taubinStep(kLambda);
+        taubinStep(kMu);
+    }
+
+    // Pass B: a few gentle zero-tension DT-ridge iterations to recenter
+    // smoothed interior points inside the worm body without shrinking the loop.
+    CenterlineSnakeParams bridgeParams = params;
+    bridgeParams.iterations = std::min(std::max(1, params.iterations), 6);
+    bridgeParams.alpha      = 0.0;
+    bridgeParams.beta       = std::min(params.beta, 0.04);
+    bridgeParams.lambda     = std::min(params.lambda, 0.35);
+
+    cv::Point2f overlapCenter(0.f, 0.f);
+    bool hasOverlap = false;
+    if (!refineSnakeCore(blob, mask, bounds, candidate, pinH, pinT,
+                         nPoints, bridgeParams, overlapCenter, hasOverlap)) {
+        return false;
+    }
+
+    const float newLen = arcLen(candidate);
+    if (newLen < 0.94f * origLen || newLen > 1.06f * origLen) {
+        return false;
+    }
+    points = std::move(candidate);
     return true;
 }
 

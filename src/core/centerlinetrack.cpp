@@ -10,8 +10,8 @@ namespace Centerline {
 
 namespace {
 
-constexpr float kShapeSigma = 3.f;            // px per frame: mean midline displacement
-constexpr float kTipSigma = 3.f;              // px per frame: visible tip displacement
+constexpr float kMinShapeSigma = 3.f;         // px per frame floor: mean midline displacement
+constexpr float kMinTipSigma = 3.f;           // px per frame floor: visible tip displacement
 constexpr float kLoopFlipCost = 3.f;          // loop direction reversing between frames
 constexpr float kVanishCost = 3.f;            // a visible end becoming hidden
 constexpr float kAppearCost = 1.5f;           // a hidden end becoming visible
@@ -19,9 +19,14 @@ constexpr float kLoopMinTurning = 0.75f * static_cast<float>(CV_PI);
 constexpr int   kMaxOptionsPerFrame = 30;
 constexpr float kSkipCost = 6.f;              // leaving one frame out of a bridge sequence
 constexpr int   kMaxSkip = 3;                 // consecutive frames a bridge may skip
-constexpr float kOptionDedupDistance = 1.f;   // px mean distance treated as the same route
+constexpr float kMinOptionDedupDistance = 1.f; // px floor: mean distance treated as same route
 constexpr float kIslandBreakFraction = 0.35f; // mean displacement (of body length) that ends an island
-constexpr float kIslandAmbiguity = 1.f;       // px: aligned vs reversed too close to call
+constexpr float kMinIslandAmbiguity = 1.f;    // px floor: aligned vs reversed too close to call
+
+struct BridgeMotionScale {
+    float shapeSigma = kMinShapeSigma;
+    float tipSigma = kMinTipSigma;
+};
 
 std::vector<cv::Point2f> reversedPoints(std::vector<cv::Point2f> pts)
 {
@@ -68,18 +73,18 @@ State makeState(std::vector<cv::Point2f> pts, RouteEndKind front, RouteEndKind b
 bool visible(RouteEndKind k) { return k != RouteEndKind::Hidden; }
 
 // Cost of moving from state a to state b across `frames` frames.
-float transitionCost(const State& a, const State& b, int frames)
+float transitionCost(const State& a, const State& b, int frames, const BridgeMotionScale& scale)
 {
     // Allowances grow like a random walk over skipped frames.
     const float k = std::sqrt(static_cast<float>(std::max(1, frames)));
-    const float shape = meanDistance(a.pts, b.pts) / (kShapeSigma * k);
+    const float shape = meanDistance(a.pts, b.pts) / (scale.shapeSigma * k);
     float cost = 0.5f * shape * shape;
     // Each end must move plausibly. A hidden end is only a guess, so it gets a
     // wider allowance; charging it at all keeps a visible tip from silently
     // changing ends when the other end is hidden.
     auto endCost = [&](const cv::Point2f& p, RouteEndKind pk, const cv::Point2f& q, RouteEndKind qk) {
         const int hidden = (visible(pk) ? 0 : 1) + (visible(qk) ? 0 : 1);
-        const float sigma = kTipSigma * static_cast<float>(1 + hidden) * k;
+        const float sigma = scale.tipSigma * static_cast<float>(1 + hidden) * k;
         const float d = static_cast<float>(cv::norm(p - q)) / sigma;
         return 0.5f * d * d;
     };
@@ -137,7 +142,8 @@ struct GapSolution {
 // are filled afterwards from their chosen neighbours.
 GapSolution solveGap(const State* left, int leftFrame,
                      const State* right, int rightFrame,
-                     const std::vector<FrameInfo*>& frames)
+                     const std::vector<FrameInfo*>& frames,
+                     const BridgeMotionScale& scale)
 {
     GapSolution sol;
     sol.chosen.assign(frames.size(), -1);
@@ -171,14 +177,14 @@ GapSolution solveGap(const State* left, int leftFrame,
             // From the left anchor (or a free start), skipping the first a frames.
             if (a <= kMaxSkip) {
                 const float skip = static_cast<float>(a) * kSkipCost;
-                const float c = st.unary + skip + (left ? transitionCost(*left, st, frameAt(a) - leftFrame) : 0.f);
+                const float c = st.unary + skip + (left ? transitionCost(*left, st, frameAt(a) - leftFrame, scale) : 0.f);
                 if ((left || a == 0 || a == m) && c < cost[a][s]) { cost[a][s] = c; back[a][s] = {-1, -1}; }
             }
             for (int d = 1; d <= kMaxSkip + 1 && a - d >= 0; ++d) {
                 const int p = a - d;
                 for (int q = 0; q < statesAt(p); ++q) {
                     if (!std::isfinite(cost[p][q])) continue;
-                    const float c = cost[p][q] + transitionCost(stateAt(p, q), st, frameAt(a) - frameAt(p)) +
+                    const float c = cost[p][q] + transitionCost(stateAt(p, q), st, frameAt(a) - frameAt(p), scale) +
                                     st.unary + static_cast<float>(d - 1) * kSkipCost;
                     if (c < cost[a][s]) { cost[a][s] = c; back[a][s] = {p, q}; }
                 }
@@ -194,8 +200,8 @@ GapSolution solveGap(const State* left, int leftFrame,
             const auto [p, q] = back[a][s];
             if (a < m) {
                 const State& st = stateAt(a, s);
-                const float incoming = p >= 0 ? transitionCost(stateAt(p, q), st, frameAt(a) - frameAt(p))
-                                              : (left ? transitionCost(*left, st, frameAt(a) - leftFrame) : 0.f);
+                const float incoming = p >= 0 ? transitionCost(stateAt(p, q), st, frameAt(a) - frameAt(p), scale)
+                                              : (left ? transitionCost(*left, st, frameAt(a) - leftFrame, scale) : 0.f);
                 chosen[active[a]] = s;
                 frameCost[active[a]] = st.unary + incoming;
             }
@@ -242,8 +248,8 @@ GapSolution solveGap(const State* left, int leftFrame,
         float best = inf;
         for (int s = 0; s < statesAt(a); ++s) {
             const State& st = stateAt(a, s);
-            const float c = st.unary + (prev ? transitionCost(*prev, st, frameAt(a) - prevFrame) : 0.f) +
-                            (next ? transitionCost(st, *next, nextFrame - frameAt(a)) : 0.f);
+            const float c = st.unary + (prev ? transitionCost(*prev, st, frameAt(a) - prevFrame, scale) : 0.f) +
+                            (next ? transitionCost(st, *next, nextFrame - frameAt(a), scale) : 0.f);
             if (c < best) { best = c; sol.chosen[j] = s; sol.frameCost[j] = c; }
         }
         if (sol.chosen[j] >= 0) sol.skipped.push_back(j);
@@ -259,8 +265,8 @@ GapSolution solveGap(const State* left, int leftFrame,
         if (prev) {
             State flipped = makeState(reversedPoints(st.pts), st.backKind, st.frontKind, st.unary, st.option,
                                       !st.reversed, QString());
-            sol.orientationSupport[j] = transitionCost(*prev, flipped, frameAt(a) - prevFrame) -
-                                        transitionCost(*prev, st, frameAt(a) - prevFrame);
+            sol.orientationSupport[j] = transitionCost(*prev, flipped, frameAt(a) - prevFrame, scale) -
+                                        transitionCost(*prev, st, frameAt(a) - prevFrame, scale);
         }
         prev = &st;
         prevFrame = frameAt(a);
@@ -392,7 +398,11 @@ TrackPassResult processTrackContinuity(const CenterlineFrameContext& ctx,
     };
 
     // Link consecutive clean frames into islands, aligning each to the last.
+    const float islandAmbiguity = std::max(kMinIslandAmbiguity, 0.025f * fallbackLength);
+    const float optionDedupDistance = std::max(kMinOptionDedupDistance, 0.025f * fallbackLength);
     std::vector<std::vector<int>> islands;
+    std::vector<float> cleanShapeDisps;
+    std::vector<float> cleanTipDisps;
     for (int i = 0; i < n; ++i) {
         FrameInfo& fi = frames[i];
         if (fi.kind != FrameKind::Clean) continue;
@@ -403,16 +413,43 @@ TrackPassResult processTrackContinuity(const CenterlineFrameContext& ctx,
             const float dSame = meanDistance(prev, cur);
             const float dRev = meanDistance(prev, reversedPoints(cur));
             extend = std::min(dSame, dRev) <= kIslandBreakFraction * fallbackLength &&
-                     std::abs(dSame - dRev) >= kIslandAmbiguity;
-            if (extend && dRev < dSame) {
-                reverseCenterline(fi.blob.centerline);
-                reverseStoredFrame(io, ctx.wormId, fi.frame,
-                                   QStringLiteral("aligned with previous clean frame"));
+                     std::abs(dSame - dRev) >= islandAmbiguity;
+            if (extend) {
+                const auto aligned = (dRev < dSame) ? reversedPoints(cur) : cur;
+                cleanShapeDisps.push_back(std::min(dSame, dRev));
+                cleanTipDisps.push_back(static_cast<float>(cv::norm(prev.front() - aligned.front())));
+                cleanTipDisps.push_back(static_cast<float>(cv::norm(prev.back() - aligned.back())));
+                if (dRev < dSame) {
+                    reverseCenterline(fi.blob.centerline);
+                    reverseStoredFrame(io, ctx.wormId, fi.frame,
+                                       QStringLiteral("aligned with previous clean frame"));
+                }
             }
         }
         if (!extend) islands.emplace_back();
         islands.back().push_back(i);
         fi.island = static_cast<int>(islands.size()) - 1;
+    }
+
+    // Self-calibrate per-frame bridge sigmas from this worm's clean-island motion
+    // (adapts automatically to magnification, worm size, and camera FPS).
+    BridgeMotionScale motionScale;
+    {
+        const float lengthFloor = std::max(kMinShapeSigma, 0.07f * fallbackLength);
+        const float lengthCap = std::max(lengthFloor, 0.25f * fallbackLength);
+        auto percentile75 = [](std::vector<float>& vals) -> float {
+            const size_t idx = (vals.size() * 3) / 4;
+            std::nth_element(vals.begin(), vals.begin() + idx, vals.end());
+            return vals[idx];
+        };
+        motionScale.shapeSigma = lengthFloor;
+        motionScale.tipSigma = std::max(kMinTipSigma, 0.07f * fallbackLength);
+        if (cleanShapeDisps.size() >= 10) {
+            motionScale.shapeSigma = std::clamp(percentile75(cleanShapeDisps), lengthFloor, lengthCap);
+        }
+        if (cleanTipDisps.size() >= 20) {
+            motionScale.tipSigma = std::clamp(percentile75(cleanTipDisps), motionScale.tipSigma, lengthCap);
+        }
     }
 
     std::vector<int> anchors;
@@ -438,9 +475,11 @@ TrackPassResult processTrackContinuity(const CenterlineFrameContext& ctx,
         return makeState(sampled(frames[idx].blob.centerline), RouteEndKind::ObservedTip,
                          RouteEndKind::ObservedTip, 0.f, -1, false, QStringLiteral("anchor"));
     };
-    result.log << QStringLiteral("worm %1: %2 frames, %3 clean islands, %4 anchors (min %5 frames)")
+    result.log << QStringLiteral("worm %1: %2 frames, %3 clean islands, %4 anchors (min %5 frames), bridge sigmas shape=%6 tip=%7 px")
                       .arg(ctx.wormId).arg(n).arg(islands.size()).arg(anchors.size())
-                      .arg(config.minIslandFrames);
+                      .arg(config.minIslandFrames)
+                      .arg(motionScale.shapeSigma, 0, 'f', 2)
+                      .arg(motionScale.tipSigma, 0, 'f', 2);
 
     // ── Pass 2: bridge every gap between anchors ─────────────────────────────
     // Gaps are the frames outside anchor islands, bounded by the anchors (or
@@ -552,8 +591,8 @@ TrackPassResult processTrackContinuity(const CenterlineFrameContext& ctx,
                 bool duplicate = false;
                 for (int k : kept) {
                     const auto& other = fi.routes.options[k].points;
-                    duplicate |= meanDistance(pts, other) < kOptionDedupDistance ||
-                                 meanDistance(pts, reversedPoints(other)) < kOptionDedupDistance;
+                    duplicate |= meanDistance(pts, other) < optionDedupDistance ||
+                                 meanDistance(pts, reversedPoints(other)) < optionDedupDistance;
                 }
                 if (duplicate) continue;
                 kept.push_back(o);
@@ -571,7 +610,8 @@ TrackPassResult processTrackContinuity(const CenterlineFrameContext& ctx,
             }
         }
         gap.sol = solveGap(gap.leftAnchor >= 0 ? &leftState : nullptr, leftFrame,
-                           gap.rightAnchor >= 0 ? &rightState : nullptr, rightFrame, members);
+                           gap.rightAnchor >= 0 ? &rightState : nullptr, rightFrame,
+                           members, motionScale);
         result.log << QStringLiteral("gap frames %1-%2 between islands %3 and %4: L=%5 same=%6 reversed=%7 margin=%8%9")
             .arg(gap.members.empty() ? -1 : frames[gap.members.front()].frame)
             .arg(gap.members.empty() ? -1 : frames[gap.members.back()].frame)
@@ -700,6 +740,9 @@ TrackPassResult processTrackContinuity(const CenterlineFrameContext& ctx,
                         std::swap(st.frontKind, st.backKind);
                         st.turning = -st.turning;
                     }
+                    const std::vector<cv::Point2f> rawBridgePts = st.pts;
+                    const bool bridgeSmoothed =
+                        smoothBridgedCenterline(blob, st.pts, ctx.nPts, ctx.snakeParams);
                     cl.points.assign(st.pts.begin(), st.pts.end());
                     auto registerEnd = [&](const cv::Point2f& p, RouteEndKind kind) {
                         if (kind != RouteEndKind::Hidden) {
@@ -721,6 +764,7 @@ TrackPassResult processTrackContinuity(const CenterlineFrameContext& ctx,
                     cl.headTipIdx = registerEnd(st.pts.front(), st.frontKind);
                     cl.tailTipIdx = registerEnd(st.pts.back(), st.backKind);
                     rec.branch = Debug::CenterlineBranch::ContactBridge;
+                    rec.snakeRan = bridgeSmoothed;
                     rec.decisions << QStringLiteral("contact bridge: chose %1; frame cost %2 (unary %3)")
                                          .arg(st.summary).arg(gap.sol.frameCost[j], 0, 'f', 2).arg(st.unary, 0, 'f', 2);
                     rec.decisions << QStringLiteral("contact bridge: orientation support from previous frame %1")
@@ -729,10 +773,11 @@ TrackPassResult processTrackContinuity(const CenterlineFrameContext& ctx,
                         rec.decisions << QStringLiteral("contact bridge: other pairing would choose %1; frame cost %2")
                                              .arg(fi.states[gap.sol.alternative[j]].summary)
                                              .arg(gap.sol.alternativeCost[j], 0, 'f', 2);
-                    rec.initialCenterline = st.pts;
-                    rec.resampledCenterline = st.pts;
+                    rec.initialCenterline = rawBridgePts;
+                    rec.resampledCenterline = rawBridgePts;
                     rec.finalCenterline = st.pts;
-                    rec.initialArcLength = rec.finalArcLength = resampledArcLength(st.pts, ctx.nPts);
+                    rec.initialArcLength = resampledArcLength(rawBridgePts, ctx.nPts);
+                    rec.finalArcLength = resampledArcLength(st.pts, ctx.nPts);
                     rec.finalTurningAngle = st.turning;
                     rec.d3RouteDebugAvailable = true;
                     rec.d3RouteStartIsHead = true;

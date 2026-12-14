@@ -76,7 +76,13 @@ direction, scoring:
 - per frame: length deviation and end type (visible tip, short branch, hidden);
 - per step: mean midline displacement, each end's displacement (a guessed hidden end gets a
   wider allowance), a visible end vanishing or a hidden one reappearing, and a reversal of
-  loop direction;
+  loop direction; transition sigmas self-calibrate from each worm's own clean-island motion
+  and body length so costs adapt across magnifications and frame rates;
+- on 0-tip closed rings, the thickest skeleton pixel (distance-transform maximum) is seeded
+  as an additional candidate cut/start node so translating rings still resolve;
+- when `CenterlineSnakeParams::enabled` is true, chosen `B-1` bridged polylines receive
+  zero-shrinkage Taubin smoothing plus gentle DT-ridge recentering inside the blob mask with
+  both endpoints pinned;
 - a frame may be skipped at a fixed cost (up to three in a row) and is then filled from its
   neighbours and flagged.
 
@@ -135,10 +141,10 @@ points. The body-length sample for Phase A is taken from this resampled curve.
 
 **Step 4 — snake refinement** (`Clean` frames only, when `CenterlineSnakeParams::enabled`
 is true). An active contour is relaxed toward the distance-transform ridge under tension,
-rigidity, and image forces (`CenterlineSnakeParams`) with both tips pinned, then resampled
-to equal arc-length spacing so interior samples (including the midpoint) stay uniformly
-distributed. A finished centerline is never reversed afterwards; orientation is enforced
-while S-1/B-1 chooses a route.
+rigidity, and bilinear normal-projected image forces (`CenterlineSnakeParams`, clamped per
+iteration to prevent folds) with both tips pinned, then resampled to equal arc-length
+spacing so interior samples (including the midpoint) stay uniformly distributed. A finished
+centerline is never reversed afterwards; orientation is enforced while S-1/B-1 chooses a route.
 
 **Step 5 — predictor update.** Head, tail, and centre positions are stored in
 `HeadTailPredictor`. Each end also carries an **age**: frames since it was last observed as
@@ -170,7 +176,8 @@ check on the two tips.
    with a reason (saved in `worms.json`), `REVIEW` in the head/tail workbook, a count in the
    processing summary, and a `REVIEW:` line in their DEBUG log.
 5. **Midpoint smoothing** (optional, `setSmoothCenterline`). A degree-2 Savitzky–Golay
-   filter over a window of `2 · sgHalfWindow + 1` consecutive frames smooths the
+   filter over an FPS-scaled window (~0.28 s by default, half-window clamped to `[2, 15]`,
+   or overridden via `setSgHalfWindow`) smooths the
    centerline midpoint used for the trace. On `Clean` frames, the filtered midpoint
    guides a second snake relaxation while the detected head and tail remain pinned.
    Frames with a filtered midpoint outside the blob mask keep their original centerline.

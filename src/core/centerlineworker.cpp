@@ -191,10 +191,19 @@ static TipGeomFeatures computeTipGeomFeatures(
     bodyAxis.x /= axisLen;
     bodyAxis.y /= axisLen;
 
-    // Feature A: contour asymmetry – nearest contour point to tip, then K
-    // points on each side.  Mean angle each side makes with body axis.
-    int tipContourIdx = 0;
-    {
+    // Feature A: contour asymmetry – sample K arc-length-spaced points on each
+    // side of the tip apex so the measurement is invariant to CHAIN_APPROX_SIMPLE
+    // vertex compression and video magnification.
+    std::vector<float> cumArc(N + 1, 0.f);
+    for (int i = 0; i < N; ++i) {
+        const cv::Point& a = contour[i];
+        const cv::Point& b = contour[(i + 1) % N];
+        cumArc[i + 1] = cumArc[i] + std::hypot(static_cast<float>(b.x - a.x),
+                                               static_cast<float>(b.y - a.y));
+    }
+    const float perimeter = cumArc.back();
+    if (perimeter > 4.f) {
+        int tipContourIdx = 0;
         float minDist2 = 1e9f;
         for (int i = 0; i < N; ++i) {
             const float dx = contour[i].x - tipPoint.x;
@@ -202,29 +211,41 @@ static TipGeomFeatures computeTipGeomFeatures(
             const float d2 = dx * dx + dy * dy;
             if (d2 < minDist2) { minDist2 = d2; tipContourIdx = i; }
         }
-    }
-    const int K = std::min(10, N / 4);
-    if (K >= 2) {
-        auto meanAngleFromAxis = [&](bool leftSide) -> float {
-            float sumAngle = 0.f;
-            int   count   = 0;
-            for (int k = 1; k <= K; ++k) {
-                const int idx = leftSide
-                    ? ((tipContourIdx - k) % N + N) % N
-                    :  (tipContourIdx + k) % N;
-                cv::Point2f v(contour[idx].x - tipPoint.x,
-                              contour[idx].y - tipPoint.y);
-                const float len = std::hypot(v.x, v.y);
-                if (len < 0.5f) continue;
-                v.x /= len; v.y /= len;
-                const float dot = std::clamp(v.x * bodyAxis.x + v.y * bodyAxis.y,
-                                             -1.f, 1.f);
-                sumAngle += std::acos(dot);
-                ++count;
-            }
-            return count > 0 ? sumAngle / count : 0.f;
+        auto sampleContourArc = [&](float s) -> cv::Point2f {
+            s = std::fmod(s, perimeter);
+            if (s < 0.f) s += perimeter;
+            auto it = std::upper_bound(cumArc.begin(), cumArc.end() - 1, s);
+            const int idx = std::clamp(static_cast<int>(std::distance(cumArc.begin(), it)) - 1, 0, N - 1);
+            const float segLen = cumArc[idx + 1] - cumArc[idx];
+            const float t = (segLen > 1e-6f) ? (s - cumArc[idx]) / segLen : 0.f;
+            const cv::Point& p0 = contour[idx];
+            const cv::Point& p1 = contour[(idx + 1) % N];
+            return cv::Point2f(p0.x + t * (p1.x - p0.x), p0.y + t * (p1.y - p0.y));
         };
-        result.asymmetry = std::abs(meanAngleFromAxis(true) - meanAngleFromAxis(false));
+        const float tipS = cumArc[tipContourIdx];
+        const float bodyLen = Centerline::arcLength(cl);
+        const float stepArc = std::clamp(0.03f * bodyLen, 1.0f, 4.0f);
+        const int K = std::min(8, static_cast<int>((0.25f * perimeter) / stepArc));
+        if (K >= 2) {
+            auto meanAngleFromAxis = [&](bool leftSide) -> float {
+                float sumAngle = 0.f;
+                int   count   = 0;
+                for (int k = 1; k <= K; ++k) {
+                    const float s = leftSide ? (tipS - k * stepArc) : (tipS + k * stepArc);
+                    const cv::Point2f pt = sampleContourArc(s);
+                    cv::Point2f v(pt.x - tipPoint.x, pt.y - tipPoint.y);
+                    const float len = std::hypot(v.x, v.y);
+                    if (len < 0.5f) continue;
+                    v.x /= len; v.y /= len;
+                    const float dot = std::clamp(v.x * bodyAxis.x + v.y * bodyAxis.y,
+                                                 -1.f, 1.f);
+                    sumAngle += std::acos(dot);
+                    ++count;
+                }
+                return count > 0 ? sumAngle / count : 0.f;
+            };
+            result.asymmetry = std::abs(meanAngleFromAxis(true) - meanAngleFromAxis(false));
+        }
     }
 
     // Feature B: centerline curvature variance in the first/last 20% of points
@@ -417,7 +438,23 @@ void CenterlineWorker::setSmoothCenterline(bool smooth)
 
 void CenterlineWorker::setSgHalfWindow(int halfWindow)
 {
-    m_sgHalfWindow = std::max(1, halfWindow);
+    // Degree-2 Savitzky-Golay requires h >= 2 (h == 1 is the identity filter).
+    m_sgHalfWindowOverride = std::max(2, halfWindow);
+}
+
+void CenterlineWorker::setSgWindowSeconds(double seconds)
+{
+    m_sgWindowSeconds = std::clamp(seconds, 0.05, 2.0);
+    m_sgHalfWindowOverride = -1;
+}
+
+int CenterlineWorker::effectiveSgHalfWindow() const
+{
+    if (m_sgHalfWindowOverride >= 2) {
+        return m_sgHalfWindowOverride;
+    }
+    const int derived = static_cast<int>(std::lround(0.5 * (m_sgWindowSeconds * m_fps - 1.0)));
+    return std::clamp(derived, 2, 15);
 }
 
 QMap<int, Tracking::DetectedBlob> CenterlineWorker::getDetectedBlobsForFrame(int frameNumber) const
@@ -788,7 +825,7 @@ void CenterlineWorker::doWork()
             smoothMidpointsAndRelaxCenterlines(
                 m_storage, m_sharedStorageMutex.data(),
                 wormId, sortedPoints,
-                m_sgHalfWindow, nPts, m_snakeParams);
+                effectiveSgHalfWindow(), nPts, m_snakeParams);
         }
 
         ++processedWorms;

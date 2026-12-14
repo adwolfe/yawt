@@ -101,6 +101,14 @@ bool relaxCenterlineToSmoothedMidpoint(Tracking::DetectedBlob& blob,
                                       int nPoints,
                                       const CenterlineSnakeParams& params);
 
+// Gently smooth a self-crossed / bridged centerline inside its blob mask to
+// remove 1-px skeleton stair-stepping and sharp junction corners while keeping
+// both endpoints pinned and preserving arc length.
+bool smoothBridgedCenterline(const Tracking::DetectedBlob& blob,
+                             std::vector<cv::Point2f>& points,
+                             int nPoints,
+                             const CenterlineSnakeParams& params);
+
 } // namespace Centerline
 
 #endif // CENTERLINEPROCESSOR_H
