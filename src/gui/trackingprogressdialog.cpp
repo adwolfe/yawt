@@ -113,7 +113,7 @@ bool TrackingProgressDialog::computeCenterlineChecked() const {
 }
 
 bool TrackingProgressDialog::skipMergedFramesChecked() const {
-    if (!ui) return false;
+    if (!ui) return true;
     return ui->skipMergedFramesCheckBox->isChecked();
 }
 

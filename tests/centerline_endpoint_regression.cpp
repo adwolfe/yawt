@@ -97,6 +97,90 @@ int main(int argc, char** argv) {
         require(same(result.debugRecord.initialCenterline.back(), cl.points.back()), "initial and final tail differ");
         require(Centerline::relaxCenterlineToSmoothedMidpoint(result.blob, {90, 60}, 20, {}), "midpoint relaxation failed");
         require(same(result.blob.centerline.points.front(), head.point) && same(result.blob.centerline.points.back(), tail.point), "midpoint relaxation changed tips");
+        // Post-snake centerline points must be uniformly spaced by arc length so points[n/2] is the true midpoint.
+        {
+            const auto& pts = cl.points;
+            require(static_cast<int>(pts.size()) == context.nPts, "post-snake centerline lost nPts");
+            float minSeg = std::numeric_limits<float>::max();
+            float maxSeg = 0.f;
+            for (size_t i = 1; i < pts.size(); ++i) {
+                const float seg = static_cast<float>(cv::norm(pts[i] - pts[i - 1]));
+                minSeg = std::min(minSeg, seg);
+                maxSeg = std::max(maxSeg, seg);
+            }
+            require(minSeg > 0.f && (maxSeg / minSeg) < 1.05f, "post-snake vertices are not evenly spaced by arc length");
+        }
+        // snakeParams.enabled = false must actually skip Step 4 while keeping pinned tips and nPts.
+        {
+            Centerline::CenterlineFrameContext noSnakeCtx = context;
+            noSnakeCtx.snakeParams.enabled = false;
+            Centerline::CenterlineSweepState noSnakeState;
+            auto noSnakeRes = Centerline::processFrame(noSnakeCtx, {0, 1, true}, noSnakeState, io);
+            require(noSnakeRes.processed && !noSnakeRes.debugRecord.snakeRan, "snake ran despite snakeParams.enabled == false");
+            require(static_cast<int>(noSnakeRes.blob.centerline.points.size()) == noSnakeCtx.nPts, "no-snake centerline wrong point count");
+            require(same(noSnakeRes.blob.centerline.points.front(), head.point) &&
+                    same(noSnakeRes.blob.centerline.points.back(), tail.point),
+                    "no-snake centerline endpoints mismatch");
+        }
+        // Deferring self-crossed routing in Pass 1 skips standalone S-1/D-4 while preserving topology and tips.
+        {
+            Centerline::CenterlineFrameIo crossedIo = io;
+            crossedIo.getDetectedBlobsForFrame = [&](int) { return QMap<int, Tracking::DetectedBlob>{{1, crossed}}; };
+            Centerline::CenterlineSweepState crossedState;
+            Centerline::CenterlineFrameRequest deferredReq{0, 1, true};
+            deferredReq.deferSelfCrossedRouting = true;
+            auto deferredRes = Centerline::processFrame(context, deferredReq, crossedState, crossedIo);
+            require(deferredRes.processed, "deferred self-crossed frame was not processed");
+            require(deferredRes.blob.centerline.topology == Tracking::TopologyState::SelfCrossed, "deferred frame lost SelfCrossed topology");
+            require(deferredRes.blob.centerline.points.empty(), "deferred self-crossed frame should not run S-1/D-4 in Pass 1");
+            require(!deferredRes.blob.centerline.tipCandidates.empty(), "deferred self-crossed frame lost visible tips");
+        }
+        // Pass 2 must read the TipFeatureBaseline populated during Pass 1 rather than a stale empty copy.
+        {
+            std::map<int, Tracking::DetectedBlob> liveBlobs;
+            Tracking::Track liveTrack;
+            for (int f = 0; f < 35; ++f) {
+                Tracking::DetectedBlob b = (f == 17) ? crossed : blob;
+                liveBlobs[f] = b;
+                Tracking::TrackPoint tp;
+                tp.frameNumber = f;
+                tp.position = {90.f, 60.f};
+                tp.quality = Tracking::TrackPointQuality::Single;
+                liveTrack.push_back(tp);
+            }
+            Centerline::TipFeatureBaseline liveBaseline;
+            bool pass1Finished = false;
+            int pass2BaselineReadsWithSamples = 0;
+            Centerline::CenterlineFrameContext liveCtx = context;
+            liveCtx.sortedPoints = &liveTrack;
+            liveCtx.refLength = 100.f;
+            Centerline::CenterlineFrameIo liveIo = io;
+            liveIo.getDetectedBlobsForFrame = [&](int f) {
+                QMap<int, Tracking::DetectedBlob> out;
+                if (liveBlobs.count(f)) out.insert(1, liveBlobs[f]);
+                return out;
+            };
+            liveIo.setDetectedBlobForFrame = [&](int f, int, const auto& b) {
+                liveBlobs[f] = b;
+                if (f == 34) pass1Finished = true;
+            };
+            liveIo.recordTipFeatureSample = [&](int, float curv, float width) {
+                liveBaseline.addCurvatureSample(curv);
+                liveBaseline.addWidthSample(width);
+            };
+            liveIo.recordBodyLengthSample = [&](int, float len) {
+                liveBaseline.addLengthSample(len);
+            };
+            liveIo.getTipBaseline = [&](int) {
+                if (pass1Finished && liveBaseline.lengthSamples >= 30) ++pass2BaselineReadsWithSamples;
+                return liveBaseline;
+            };
+            Centerline::TrackPassConfig cfg;
+            cfg.minIslandFrames = 5;
+            Centerline::processTrackContinuity(liveCtx, liveIo, cfg);
+            require(liveBaseline.lengthSamples >= 30, "Pass 1 did not accumulate baseline samples");
+            require(pass2BaselineReadsWithSamples > 0, "Pass 2 never read the post-Pass-1 TipFeatureBaseline");
+        }
         if (argc > 1) {
             TrackingDataStorage storage;
             storage.setDetectedBlobForFrame(0, 1, result.blob);

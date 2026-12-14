@@ -365,7 +365,7 @@ private:
     Centerline::CenterlineSnakeParams m_centerlineSnakeParams;
     bool m_centerlineEnabled = true;
     bool m_lastCenterlinePassRan = false;
-    bool m_skipMergedFrames = false;
+    bool m_skipMergedFrames = true;
     bool m_smoothCenterline = true;
     float m_maxReversalFraction = 0.25f;
     QMap<int, QList<int>> m_headTailSwapData;     // net (XOR) swaps per worm

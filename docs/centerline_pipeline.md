@@ -56,7 +56,9 @@ non-lost frame. A throwaway skeleton centerline is built on a temporary copy of 
 and its arc length recorded. `refLength` is the median. Nothing is written to storage.
 
 **Pass 1 — clean islands.** Every frame runs `Centerline::processFrame` on its own (no
-predictor; the steps below). Consecutive clean frames are linked into **islands**: each
+predictor; self-crossed route selection is deferred to Pass 2 so Pass 1 only builds clean
+paths, accumulates the tip-feature baseline, and reclassifies tightly coiled hole-less blobs
+via synthetic holes). Consecutive clean frames are linked into **islands**: each
 frame's centerline is compared with the previous one, both as-is and reversed (mean
 point-to-point distance), and reversed if that matches better, so each physical end is
 tracked without being named. A frame whose shape jumps by more than a third of the body
@@ -95,10 +97,6 @@ curvature peak for non-clean frames, or a terminal-axis boundary intersection fo
 (Phase C.2), (g) head/tail assignment (Phase C.1). Results are written back to the blob.
 On `Clean` frames the tip features are sampled into the baseline (Phase A).
 
-Between Step 1 and Step 2, on a `SelfCrossed` frame where the predictor has velocity,
-the **omega unzipper** tries cutting the mask along the predicted crossing and re-running
-detection; if the cut blob classifies as `Clean` it replaces the original for this frame.
-
 **Step 2 — build the centerline.** Dispatch on topology:
 
 | Branch | Condition | Method |
@@ -135,10 +133,12 @@ median; never the previous frame's output.
 **Step 3 — resample** the polyline to `CenterlineSnakeParams::nPoints` evenly spaced
 points. The body-length sample for Phase A is taken from this resampled curve.
 
-**Step 4 — snake refinement** (`Clean` frames only). An active contour initialised from
-the previous frame's centerline is relaxed toward the distance-transform ridge under
-tension, rigidity, and image forces (`CenterlineSnakeParams`). A finished centerline is
-never reversed afterwards; orientation is enforced while S-1 chooses a route.
+**Step 4 — snake refinement** (`Clean` frames only, when `CenterlineSnakeParams::enabled`
+is true). An active contour is relaxed toward the distance-transform ridge under tension,
+rigidity, and image forces (`CenterlineSnakeParams`) with both tips pinned, then resampled
+to equal arc-length spacing so interior samples (including the midpoint) stay uniformly
+distributed. A finished centerline is never reversed afterwards; orientation is enforced
+while S-1/B-1 chooses a route.
 
 **Step 5 — predictor update.** Head, tail, and centre positions are stored in
 `HeadTailPredictor`. Each end also carries an **age**: frames since it was last observed as

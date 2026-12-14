@@ -19,7 +19,7 @@ namespace Centerline {
  * trusted; below it the chain breaks and the bridge is flagged for review.
  */
 struct TrackPassConfig {
-    bool  skipMergedFrames = false;
+    bool  skipMergedFrames = true;
     int   minIslandFrames = 25;
     float reviewMargin = 4.f;
     float frameResidualReview = 8.f;

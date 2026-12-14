@@ -998,8 +998,10 @@ static bool refineSnakeCore(const Tracking::DetectedBlob& blob,
         v.swap(next);
     }
 
-    if (static_cast<int>(v.size()) != nPoints) v = resample(v, nPoints);
+    v = resample(v, nPoints);
     if (v.size() < 2) return false;
+    v.front() = pinHead;
+    v.back()  = pinTail;
 
     // Self-intersection detection for debug overlay.
     auto segmentsIntersect = [](const cv::Point2f& a, const cv::Point2f& b,
@@ -1300,11 +1302,14 @@ CenterlineFrameResult processFrame(const CenterlineFrameContext& ctx,
 // ── STEP 1: detect endpoints, write back tip data ───────────
 const Centerline::TipFeatureBaseline baseline =
     io.getTipBaseline(ctx.wormId);
-// Expected body length: the clean-frame baseline once it is established,
-// otherwise the Sweep 0 median. Never the previous frame's own output, so one
-// bad frame cannot shrink the reference for the next.
-const float frameRefLength =
-    baseline.lengthSamples >= kMinBodyLengthSamples ? baseline.meanBodyLength : ctx.refLength;
+// Expected body length: during Pass 1 (deferSelfCrossedRouting), use the
+// whole-track Sweep 0 median consistently so frame order cannot cause a
+// warm-up jump after 30 frames. Otherwise use the clean-frame baseline once
+// established, falling back to Sweep 0's median. Never the previous frame's
+// own output, so one bad frame cannot shrink the reference for the next.
+const float frameRefLength = (req.deferSelfCrossedRouting && ctx.refLength > 0.f)
+    ? ctx.refLength
+    : (baseline.lengthSamples >= kMinBodyLengthSamples ? baseline.meanBodyLength : ctx.refLength);
 if (frameRefLength > 0.f) {
     framePredictor.refDistance = std::max(8.f, 0.5f * frameRefLength);
 }
@@ -1334,53 +1339,6 @@ debugRecord.decisions << QStringLiteral("loaded live predictor and previous-fram
 Debug::EndpointDebug epDebug;   // filled only when captureDebug
 Centerline::EndpointResult er = Centerline::detectEndpoints(
         blob, framePredictor, baseline, inMerge, captureDebug ? &epDebug : nullptr);
-
-// ── OMEGA UNZIPPER START ──────────────────────────────────────────
-if (er.topology == Tracking::TopologyState::SelfCrossed && framePredictor.hasVelocity) {
-    const cv::Point2f predictedHead = framePredictor.lastHeadPos + framePredictor.velHead;
-    const cv::Point2f predictedTail = framePredictor.lastTailPos + framePredictor.velTail;
-    float tipDist = ptDist(predictedHead, predictedTail);
-
-    // 1. Proximity Check
-    if (baseline.isReliable() && tipDist < baseline.meanWidth * 2.5f) {
-        cv::Point2f midPoint = (predictedHead + predictedTail) * 0.5f;
-        int localX = static_cast<int>(std::lround(midPoint.x - er.localBounds.x));
-        int localY = static_cast<int>(std::lround(midPoint.y - er.localBounds.y));
-
-        if (localX >= 0 && localY >= 0 &&
-            localX < er.distTransform.cols && localY < er.distTransform.rows) {
-
-            // 2. Width Check
-            float localRadius = er.distTransform.at<float>(localY, localX);
-            float normalRadius = baseline.meanWidth / 2.0f;
-
-            if (localRadius > normalRadius * 1.4f) {
-                Tracking::DetectedBlob splitBlob = blob;
-
-                // 3. The Cut (Draw black line between predicted tips)
-                cv::Point2f cutA = predictedHead - cv::Point2f(static_cast<float>(er.localBounds.x), static_cast<float>(er.localBounds.y));
-                cv::Point2f cutB = predictedTail - cv::Point2f(static_cast<float>(er.localBounds.x), static_cast<float>(er.localBounds.y));
-
-                if (Centerline::populateCenterlineFromContourWithCut(splitBlob, cutA, cutB, 2)) {
-
-                    // 4. Re-evaluate topology
-                    Debug::EndpointDebug splitDebug;
-                    Centerline::EndpointResult splitEr =
-                        Centerline::detectEndpoints(splitBlob, framePredictor, baseline, inMerge,
-                                                    captureDebug ? &splitDebug : nullptr);
-
-                    if (splitEr.topology == Tracking::TopologyState::Clean) {
-                        blob = splitBlob;
-                        er = splitEr;
-                        epDebug = splitDebug;
-                        debugRecord.decisions << QStringLiteral("Omega handle detected and unzipped via predictive DT");
-                    }
-                }
-            }
-        }
-    }
-}
-// ── OMEGA UNZIPPER END ────────────────────────────────────────────
 
 if (captureDebug) {
     captureEndpointDebug(er, epDebug, debugRecord);
@@ -1595,7 +1553,11 @@ if (er.topology == Tracking::TopologyState::Clean &&
                 blob.centerline.tailTipIdx = er2.tailIdx;
                 blob.centerline.topology      = er2.topology;
                 centerline.clear();
-                if (!runRouteSelection(blob, er2)) {
+                if (req.deferSelfCrossedRouting &&
+                    er2.topology == Tracking::TopologyState::SelfCrossed) {
+                    debugRecord.branch = Debug::CenterlineBranch::SelfCrossedUnresolved;
+                    debugRecord.decisions << QStringLiteral("synthetic hole reclassified frame as SelfCrossed; deferred routing to contact bridge");
+                } else if (!runRouteSelection(blob, er2)) {
                     blob = savedBlob;
                     centerline = prevCl;
                     debugRecord.decisions << QStringLiteral("synthetic hole retry failed; restored D-1 path");
@@ -1609,10 +1571,12 @@ if (er.topology == Tracking::TopologyState::Clean &&
     }
 }
 else if (er.topology == Tracking::TopologyState::SelfCrossed) {
-    // One route selector handles every self-crossed case (two, one, or no
-    // visible tips). A frame with no route inside the body-length window is
-    // left unresolved rather than given an implausible centerline.
-    if (runRouteSelection(blob, er)) {
+    if (req.deferSelfCrossedRouting) {
+        // Pass 2 (contact bridge) enumerates and solves self-crossed frames with
+        // two-sided anchor context, so skip redundant standalone S-1 routing here.
+        debugRecord.branch = Debug::CenterlineBranch::SelfCrossedUnresolved;
+        debugRecord.decisions << QStringLiteral("self-crossed routing deferred to contact bridge");
+    } else if (runRouteSelection(blob, er)) {
         debugRecord.branch = Debug::CenterlineBranch::SelfCrossedRouteSelection;
     } else {
         debugRecord.branch = Debug::CenterlineBranch::SelfCrossedUnresolved;
@@ -1663,10 +1627,10 @@ if (cleanWithTwoTips) {
     io.recordBodyLengthSample(ctx.wormId, arcLen(centerline));
 }
 
-// ── STEP 4: snake refinement (Clean only) ──────────────────
-// SelfCrossed centerlines come from S-1 route selection, which traces the
-// skeleton directly; no snake pass.
-if (er.topology == Tracking::TopologyState::Clean) {
+// ── STEP 4: snake refinement (Clean only, when enabled) ────
+// SelfCrossed centerlines come from S-1/B-1 route selection, which traces the
+// skeleton directly; no snake pass here.
+if (ctx.snakeParams.enabled && er.topology == Tracking::TopologyState::Clean) {
     cv::Mat mask;
     cv::Rect bounds;
     if (buildSnakeMask(blob, mask, bounds)) {

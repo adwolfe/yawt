@@ -16,7 +16,7 @@ struct TrackingExportSnapshot {
     double umPerPixel = 0.0;
     cv::Size frameSize;
     bool centerlineEnabled = true;
-    bool skipMergedFrames = false;
+    bool skipMergedFrames = true;
     float maxReversalFraction = 0.25f;
     int nextSharedBlobId = 1;
     QMap<int, QList<SharedBlob>> mergeRecords;

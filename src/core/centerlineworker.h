@@ -92,7 +92,7 @@ private:
     Centerline::CenterlineSnakeParams m_snakeParams;
     QList<int> m_wormIds;
     bool m_clearBaselinesAtStart = true;
-    bool m_skipMergedFrames = false;
+    bool m_skipMergedFrames = true;
     double m_fps = 25.0;
     float m_maxReversalFraction = 0.25f;
     bool m_smoothCenterline = true;

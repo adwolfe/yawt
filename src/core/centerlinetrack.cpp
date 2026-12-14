@@ -355,7 +355,6 @@ TrackPassResult processTrackContinuity(const CenterlineFrameContext& ctx,
     if (!ctx.sortedPoints) return result;
     const Tracking::Track& points = *ctx.sortedPoints;
     const int n = static_cast<int>(points.size());
-    const TipFeatureBaseline baseline = io.getTipBaseline(ctx.wormId);
     auto blobFor = [&](int frame, Tracking::DetectedBlob& out) {
         const QMap<int, Tracking::DetectedBlob> blobs = io.getDetectedBlobsForFrame(frame);
         if (!blobs.contains(ctx.wormId)) return false;
@@ -373,6 +372,7 @@ TrackPassResult processTrackContinuity(const CenterlineFrameContext& ctx,
         CenterlineSweepState state;
         CenterlineFrameRequest req{i, 1, true};
         req.skipIfMerged = config.skipMergedFrames;
+        req.deferSelfCrossedRouting = true;
         const CenterlineFrameResult r = processFrame(ctx, req, state, io);
         if (!r.processed || points[i].quality == Tracking::TrackPointQuality::Merged) continue;
         fi.blob = r.blob;
@@ -383,6 +383,8 @@ TrackPassResult processTrackContinuity(const CenterlineFrameContext& ctx,
             fi.kind = FrameKind::SelfCrossed;
     }
 
+    // Read the tip-feature baseline AFTER Pass 1 has accumulated clean-frame samples.
+    const TipFeatureBaseline baseline = io.getTipBaseline(ctx.wormId);
     const float fallbackLength = baseline.lengthSamples >= 30 ? baseline.meanBodyLength
                                                               : (ctx.refLength > 0.f ? ctx.refLength : 40.f);
     auto sampled = [&](const Tracking::BlobCenterline& cl) {

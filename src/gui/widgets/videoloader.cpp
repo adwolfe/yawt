@@ -1170,7 +1170,7 @@ void VideoLoader::paintEvent(QPaintEvent* event) {
             }
 
             const QList<QPointF> centerlinePoints =
-                Centerline::extractResampledCenterlinePoints(blob, 10);
+                Centerline::extractOrderedCenterlinePoints(blob);
             if (centerlinePoints.isEmpty()) {
                 continue;
             }

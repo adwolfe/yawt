@@ -745,12 +745,14 @@ void CenterlineWorker::doWork()
             }
             return frames;
         };
-        const QList<int> motionSwapped = refineChainsByMotion(
+        QList<int> motionSwapped = refineChainsByMotion(
             io, wormId, centroids, continuity.chains, m_fps, m_maxReversalFraction, decisions);
+        std::sort(motionSwapped.begin(), motionSwapped.end());
         emit headTailMotionSwapEvent(wormId, motionSwapped);
         QList<int> linkSwapped = propagate();
-        const QList<int> geoSwapped = refineChainsByGeometry(
+        QList<int> geoSwapped = refineChainsByGeometry(
             io, wormId, centroids, continuity.chains, m_fps, decisions);
+        std::sort(geoSwapped.begin(), geoSwapped.end());
         emit headTailGeometrySwapEvent(wormId, geoSwapped);
         linkSwapped += propagate();
 
@@ -761,7 +763,9 @@ void CenterlineWorker::doWork()
                 if (netSet.contains(f)) netSet.remove(f);
                 else netSet.insert(f);
             }
-        emit headTailSwapEvent(wormId, QList<int>(netSet.begin(), netSet.end()));
+        QList<int> netSwapped(netSet.begin(), netSet.end());
+        std::sort(netSwapped.begin(), netSwapped.end());
+        emit headTailSwapEvent(wormId, netSwapped);
 
         // ── Pass 4: flag what could not be settled ───────────────────────
         QSet<int> reviewFrames;
@@ -776,7 +780,9 @@ void CenterlineWorker::doWork()
                 reviewFrames.insert(f);
             }
         }
-        emit centerlineReviewEvent(wormId, QList<int>(reviewFrames.begin(), reviewFrames.end()));
+        QList<int> sortedReviewFrames(reviewFrames.begin(), reviewFrames.end());
+        std::sort(sortedReviewFrames.begin(), sortedReviewFrames.end());
+        emit centerlineReviewEvent(wormId, sortedReviewFrames);
 
         if (m_smoothCenterline) {
             smoothMidpointsAndRelaxCenterlines(

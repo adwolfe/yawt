@@ -50,6 +50,7 @@ struct CenterlineFrameRequest {
     int step = 1;
     bool isKeyframeBootstrap = false;
     bool skipIfMerged = false;  // When true, return early without computing centerline for merged frames.
+    bool deferSelfCrossedRouting = false; // When true, classify SelfCrossed frames without running standalone S-1 routing (Pass 2 bridges them).
 };
 
 struct CenterlineFrameResult {
