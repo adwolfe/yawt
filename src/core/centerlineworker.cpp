@@ -540,6 +540,16 @@ void CenterlineWorker::setSkipMergedFrames(bool skip)
     m_skipMergedFrames = skip;
 }
 
+void CenterlineWorker::setEstimateMergedCenterlines(bool enable)
+{
+    m_estimateMergedCenterlines = enable;
+}
+
+bool CenterlineWorker::estimateMergedCenterlines() const
+{
+    return m_estimateMergedCenterlines;
+}
+
 void CenterlineWorker::setFps(double fps)
 {
     m_fps = fps > 0.0 ? fps : 25.0;

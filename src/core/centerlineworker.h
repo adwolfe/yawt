@@ -48,6 +48,13 @@ public:
     void setClearBaselinesAtStart(bool clearAtStart);
     void setSharedStorageMutex(const QSharedPointer<QMutex>& mutex);
     void setSkipMergedFrames(bool skip);
+    // Pass 4 (opt-in): after Passes 1-3 settle single-worm oriented centerlines
+    // for all worms, estimate centerlines across multi-worm merge spans using
+    // entry/exit anchors and joint multi-worm geometry. Merged frames keep
+    // TrackPointQuality::Merged and TopologyState::Merged so estimates remain
+    // cleanly separable from single-worm metrics. Default false.
+    void setEstimateMergedCenterlines(bool enable);
+    bool estimateMergedCenterlines() const;
     void setFps(double fps);
     // Fraction of within-window steps allowed to point against the majority direction
     // before the segment is considered ambiguous and skipped (0 = any reversal skips,
@@ -96,6 +103,7 @@ private:
     QList<int> m_wormIds;
     bool m_clearBaselinesAtStart = true;
     bool m_skipMergedFrames = true;
+    bool m_estimateMergedCenterlines = false;
     double m_fps = 25.0;
     float m_maxReversalFraction = 0.25f;
     bool m_smoothCenterline = true;
