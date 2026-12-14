@@ -1,0 +1,12 @@
+{
+    "sourceVideo": "S4_N2-0_0001_cropped.avi",
+    "sourceRun": "PROC_2026-12-14-124938",
+    "wormId": 4,
+    "sourceFrameStart": 1303,
+    "sourceFrameEnd": 1433,
+    "cropX": 361,
+    "cropY": 944,
+    "cropWidth": 130,
+    "cropHeight": 148,
+    "fps": 3.75
+}

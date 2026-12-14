@@ -500,6 +500,110 @@ int main(int argc, char** argv)
         require(grandRevPct <= 32.0, "aggregate facing reverse fraction regressed above 32%");
         require(grandReview.total <= 450, "flagged-for-review frame count regressed above ceiling");
 
+        // ── Hard Omega-Turn Test Videos (cropped from S4_N2-0_0001_cropped) ──
+        // Hand-verified ground-truth head positions before and after each omega
+        // turn (in cropped video coordinates). Currently printed as a benchmark
+        // scorecard; promoted to strict assertions as omega-turn handling lands.
+        struct AnchorCheck {
+            const char* label;
+            int relFrame;
+            cv::Point2f trueHead;
+        };
+        struct OmegaDatasetSpec {
+            DatasetSpec dataset;
+            int wormId;
+            std::vector<AnchorCheck> anchors;
+        };
+        const std::vector<OmegaDatasetSpec> omegaDatasets = {
+            {{"OMEGA_TEST_W2",
+              "OMEGA_TEST_W2.avi",
+              "yawt/OMEGA_TEST_W2/PROC_2026-12-14-124938/worms.json",
+              3.75},
+             2,
+             {{"pre-omega (src 1122)",  58, {56.4f, 65.6f}},
+              {"post-omega (src 1139)", 75, {64.0f, 48.2f}},
+              {"exit-crawl (src 1194)", 130, {34.0f, 37.6f}}}},
+            {{"OMEGA_TEST_W3",
+              "OMEGA_TEST_W3.avi",
+              "yawt/OMEGA_TEST_W3/PROC_2026-12-14-124938/worms.json",
+              3.75},
+             3,
+             {{"pre-turn1 (src 1135)",   0, {32.7f, 143.3f}},
+              {"post-turn1 (src 1197)", 62, {101.0f, 130.2f}},
+              {"post-turn2 (src 1245)", 110, {88.7f, 145.7f}},
+              {"post-turn3 (src 1295)", 160, {126.8f, 112.2f}}}},
+            {{"OMEGA_TEST_W4",
+              "OMEGA_TEST_W4.avi",
+              "yawt/OMEGA_TEST_W4/PROC_2026-12-14-124938/worms.json",
+              3.75},
+             4,
+             {{"pre-omega (src 1303)",   0, {51.3f, 61.3f}},
+              {"post-omega (src 1382)", 79, {82.1f, 61.9f}},
+              {"exit-crawl (src 1428)", 125, {88.7f, 113.3f}}}},
+        };
+
+        int omegaAnchorsTotal = 0;
+        int omegaAnchorsHeadMatch = 0;
+        int omegaAnchorsConsistent = 0;
+        std::cout << "\n=== OMEGA-TURN BENCHMARK CASES ===\n";
+        for (const OmegaDatasetSpec& ods : omegaDatasets) {
+            const QString videoPath = dataDir.filePath(ods.dataset.videoRelPath);
+            const QString wormsPath = dataDir.filePath(ods.dataset.wormsJsonRelPath);
+            const double fps = readVideoFps(videoPath, ods.dataset.fallbackFps);
+            const WormsJson::Document stripped = loadStrippedDocument(wormsPath);
+
+            const RunOutput run1 = runCenterlinePipeline(stripped, fps);
+            const RunOutput run2 = runCenterlinePipeline(stripped, fps);
+            verifyExactRepeatability(run1, run2, ods.dataset.name);
+
+            require(run1.scores.size() == 1, std::string(ods.dataset.name) + ": expected 1 worm");
+            const WormScore& ws = run1.scores.front();
+            require(ws.mergedWithCenterline == 0 && ws.lostWithCenterline == 0 &&
+                    ws.badPointCount == 0 && ws.spacingSpikes == 0 && ws.cleanFolds == 0,
+                    std::string(ods.dataset.name) + ": geometry hygiene failed");
+            require(ws.selfCrossedUnresolved == 0,
+                    std::string(ods.dataset.name) + ": unexpected unresolved omega frame");
+
+            std::cout << "  " << ods.dataset.name
+                      << ": clean=" << ws.cleanFrames
+                      << " sc=" << ws.selfCrossedFrames
+                      << " rev=" << (ws.reverseFraction * 100.0) << "%"
+                      << " review=" << ws.review.total
+                      << " [margin=" << ws.review.lowMargin
+                      << " cost=" << ws.review.highCost
+                      << " skip=" << ws.review.skipped << "]\n";
+
+            bool firstMatches = false;
+            bool haveFirst = false;
+            for (const AnchorCheck& ac : ods.anchors) {
+                ++omegaAnchorsTotal;
+                require(run1.blobsByFrame.contains(ac.relFrame) &&
+                            run1.blobsByFrame[ac.relFrame].contains(ods.wormId),
+                        std::string(ods.dataset.name) + ": missing anchor frame " + std::to_string(ac.relFrame));
+                const std::vector<cv::Point2f> pts =
+                    run1.blobsByFrame.value(ac.relFrame).value(ods.wormId).centerline.points;
+                require(pts.size() >= 2,
+                        std::string(ods.dataset.name) + ": empty centerline on anchor frame " + std::to_string(ac.relFrame));
+                const float dHead = static_cast<float>(cv::norm(pts.front() - ac.trueHead));
+                const float dTail = static_cast<float>(cv::norm(pts.back() - ac.trueHead));
+                const bool headMatches = dHead < dTail;
+                if (!haveFirst) {
+                    firstMatches = headMatches;
+                    haveFirst = true;
+                }
+                const bool consistentWithEntry = (headMatches == firstMatches);
+                if (headMatches) ++omegaAnchorsHeadMatch;
+                if (consistentWithEntry) ++omegaAnchorsConsistent;
+                std::cout << "    anchor " << ac.label << " rel=" << ac.relFrame
+                          << ": H=(" << pts.front().x << "," << pts.front().y << ")"
+                          << " T=(" << pts.back().x << "," << pts.back().y << ")"
+                          << " -> " << (headMatches ? "HEAD_OK" : "SWAPPED")
+                          << (consistentWithEntry ? " (consistent)" : " (FLIPPED_ACROSS_TURN)") << "\n";
+            }
+        }
+        std::cout << "  OMEGA ANCHOR SCORE: head_exact=" << omegaAnchorsHeadMatch << "/" << omegaAnchorsTotal
+                  << "  turn_consistent=" << omegaAnchorsConsistent << "/" << omegaAnchorsTotal << "\n";
+
         std::cout << "Centerline pipeline real-video regression passed\n";
         return 0;
     } catch (const std::exception& error) {
