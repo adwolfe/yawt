@@ -80,7 +80,9 @@ ReferenceAnnotationPanel::ReferenceAnnotationPanel(VideoLoader* video, QWidget* 
     tools->addWidget(new QLabel("Worm ID", this));
     tools->addWidget(m_worm);
     m_frameLabel = new QLabel("Load a video", this);
-    tools->addWidget(m_frameLabel, 1, Qt::AlignRight);
+    m_frameLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    m_frameLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    tools->addWidget(m_frameLabel, 1);
     layout->addLayout(tools);
     layout->addWidget(m_tool);
     auto button = [this](QHBoxLayout* row, const QString& text, const QString& name, std::function<void()> action) {
@@ -117,6 +119,7 @@ ReferenceAnnotationPanel::ReferenceAnnotationPanel(VideoLoader* video, QWidget* 
     layout->addLayout(eventLabels);
     m_notes = new QLineEdit(this);
     m_notes->setObjectName("referenceNotes");
+    m_notes->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     m_notes->setPlaceholderText("Notes for this worm and frame; leave invisible endpoints or body routes unmarked");
     layout->addWidget(m_notes);
     // Commit text as it is entered so a seek from the existing player cannot
@@ -153,6 +156,7 @@ ReferenceAnnotationPanel::ReferenceAnnotationPanel(VideoLoader* video, QWidget* 
     m_table->verticalHeader()->hide();
     m_table->horizontalHeader()->setMinimumSectionSize(24);
     m_table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    m_table->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Expanding);
     m_table->setMinimumWidth(0);
     m_table->setMinimumHeight(65);
     m_table->setToolTip("Click a row to select its worm and seek to its frame.");

@@ -6,6 +6,7 @@
 #include "src/utils/debugutils.h"
 
 #include <QApplication>
+#include <QLayout>
 #include <QComboBox>
 #include <QElapsedTimer>
 #include <QFile>
@@ -258,12 +259,25 @@ static void testUI(const QString& path) {
         QApplication::processEvents();
         auto* scroll = panel->findChild<QScrollArea*>();
         if (!scroll || scroll->horizontalScrollBar()->maximum() != 0) {
+            QString detail;
+            if (scroll && scroll->widget() && scroll->widget()->layout()) {
+                auto* lay = scroll->widget()->layout();
+                for (int i = 0; i < lay->count(); ++i) {
+                    auto* it = lay->itemAt(i);
+                    if (auto* w = it->widget()) {
+                        detail += QString(" [%1:%2 minH=%3]").arg(i).arg(w->objectName()).arg(w->minimumSizeHint().width());
+                    } else if (auto* l = it->layout()) {
+                        detail += QString(" [%1:lay min=%2]").arg(i).arg(l->minimumSize().width());
+                    }
+                }
+            }
             const QString msg = scroll
                 ? QString("reference controls fit the narrow side panel without horizontal scrolling "
-                          "(hbarMax=%1 viewportW=%2 contentMinW=%3)")
+                          "(hbarMax=%1 viewportW=%2 contentMinW=%3%4)")
                       .arg(scroll->horizontalScrollBar()->maximum())
                       .arg(scroll->viewport()->width())
                       .arg(scroll->widget() ? scroll->widget()->minimumSizeHint().width() : -1)
+                      .arg(detail)
                 : QStringLiteral("missing QScrollArea in ReferenceAnnotationPanel");
             throw std::runtime_error(msg.toStdString());
         }
