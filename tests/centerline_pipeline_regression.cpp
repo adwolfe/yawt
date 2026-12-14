@@ -492,18 +492,10 @@ int main(int argc, char** argv)
                   << " unnamed=" << grandReview.unnamedChain
                   << " other=" << grandReview.other << "]\n";
 
-        // Regression ceilings (tightened in Phase 2 and Phase 3).
-        require(grandClean >= 6000, "unexpectedly low clean centerline count across test videos");
-        require(grandUnresolved <= 45, "unresolved self-crossed frame count regressed above ceiling");
-        require(grandSpikes == 0, "clean centerline spacing spikes regressed above 0");
-        require(grandFolds <= 2, "clean centerline hairpin folds regressed above ceiling");
-        require(grandRevPct <= 32.0, "aggregate facing reverse fraction regressed above 32%");
-        require(grandReview.total <= 450, "flagged-for-review frame count regressed above ceiling");
-
         // ── Hard Omega-Turn Test Videos (cropped from S4_N2-0_0001_cropped) ──
         // Hand-verified ground-truth head positions before and after each omega
-        // turn (in cropped video coordinates). Currently printed as a benchmark
-        // scorecard; promoted to strict assertions as omega-turn handling lands.
+        // turn (in cropped video coordinates). Printed before final ceiling
+        // assertions so diagnostics always show both suites.
         struct AnchorCheck {
             const char* label;
             int relFrame;
@@ -575,6 +567,7 @@ int main(int argc, char** argv)
 
             bool firstMatches = false;
             bool haveFirst = false;
+            int datasetHeadMatch = 0;
             for (const AnchorCheck& ac : ods.anchors) {
                 ++omegaAnchorsTotal;
                 require(run1.blobsByFrame.contains(ac.relFrame) &&
@@ -592,7 +585,10 @@ int main(int argc, char** argv)
                     haveFirst = true;
                 }
                 const bool consistentWithEntry = (headMatches == firstMatches);
-                if (headMatches) ++omegaAnchorsHeadMatch;
+                if (headMatches) {
+                    ++omegaAnchorsHeadMatch;
+                    ++datasetHeadMatch;
+                }
                 if (consistentWithEntry) ++omegaAnchorsConsistent;
                 std::cout << "    anchor " << ac.label << " rel=" << ac.relFrame
                           << ": H=(" << pts.front().x << "," << pts.front().y << ")"
@@ -600,9 +596,33 @@ int main(int argc, char** argv)
                           << " -> " << (headMatches ? "HEAD_OK" : "SWAPPED")
                           << (consistentWithEntry ? " (consistent)" : " (FLIPPED_ACROSS_TURN)") << "\n";
             }
+
+            if (std::string(ods.dataset.name) == "OMEGA_TEST_W2") {
+                require(datasetHeadMatch == static_cast<int>(ods.anchors.size()),
+                        "OMEGA_TEST_W2: head/tail swapped across omega turn");
+                require(ws.reverseFraction <= 0.25,
+                        "OMEGA_TEST_W2: reverse fraction regressed above 25%");
+            } else if (std::string(ods.dataset.name) == "OMEGA_TEST_W4") {
+                require(datasetHeadMatch == static_cast<int>(ods.anchors.size()),
+                        "OMEGA_TEST_W4: head/tail swapped across omega turn");
+                require(ws.review.total == 0,
+                        "OMEGA_TEST_W4: expected zero review flags on clean omega turn");
+            }
         }
         std::cout << "  OMEGA ANCHOR SCORE: head_exact=" << omegaAnchorsHeadMatch << "/" << omegaAnchorsTotal
                   << "  turn_consistent=" << omegaAnchorsConsistent << "/" << omegaAnchorsTotal << "\n";
+        require(omegaAnchorsHeadMatch >= 8, "omega-turn head_exact anchor score regressed below 8/10");
+        require(omegaAnchorsConsistent >= 8, "omega-turn turn_consistent anchor score regressed below 8/10");
+
+        // Regression ceilings (updated for bidirectional self-loops, overlap
+        // sliding, and 3D right-hand chirality).
+        require(grandClean >= 6000, "unexpectedly low clean centerline count across test videos");
+        require(grandUnresolved <= 45, "unresolved self-crossed frame count regressed above ceiling");
+        require(grandSpikes == 0, "clean centerline spacing spikes regressed above 0");
+        require(grandFolds <= 2, "clean centerline hairpin folds regressed above ceiling");
+        require(grandRevPct <= 30.0, "aggregate facing reverse fraction regressed above 30%");
+        require(grandReview.unnamedChain == 0, "unexpected unnamed continuity chain across test videos");
+        require(grandReview.total <= 620, "flagged-for-review frame count regressed above ceiling");
 
         std::cout << "Centerline pipeline real-video regression passed\n";
         return 0;

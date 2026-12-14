@@ -73,10 +73,15 @@ its candidate routes (`enumerateSelfCrossedRoutes`, with the neighbouring island
 the body length); a shortest-path search then picks one route per frame, in either
 direction, scoring:
 
-- per frame: length deviation and end type (visible tip, short branch, hidden);
+- per frame: length deviation, junction turning, unused real visible tips (`unusedTipCost`),
+  overlap/retrace flags, and end type (visible tip, short branch, hidden);
 - per step: mean midline displacement, each end's displacement (a guessed hidden end gets a
-  wider allowance), a visible end vanishing or a hidden one reappearing, and a reversal of
-  loop direction; transition sigmas self-calibrate from each worm's own clean-island motion
+  wider allowance), a visible end vanishing or a hidden one reappearing (with a crossing-handoff
+  discount when two ends physically meet via overlap sliding at steady chirality), and
+  **3D right-hand-rule binormal chirality** continuity (`rightHandChirality`,
+  $\sum (\hat{t}_{i-1} \times \hat{t}_i)_z / 2\pi$); a whole-turn persistence floor across each
+  unbroken `SelfCrossed` run ensures a swapped path cannot drift its right-hand thumb across
+  zero for free; transition sigmas self-calibrate from each worm's own clean-island motion
   and body length so costs adapt across magnifications and frame rates;
 - on 0-tip closed rings, the thickest skeleton pixel (distance-transform maximum) is seeded
   as an additional candidate cut/start node so translating rings still resolve;
@@ -115,23 +120,29 @@ On `Clean` frames the tip features are sampled into the baseline (Phase A).
 | **D-4** fallback contour skeleton | `Merged`, or D-1 failed to produce a centerline | Legacy `Tracking::populateCenterlineFromContour` |
 
 **S-1 route selection** (`src/core/centerlineroutes.cpp`). The skeleton is compressed into
-endpoints, junction clusters, and the branches between them. Every edge-simple walk that
-starts at a visible endpoint (or, with none visible, at the point nearest a predicted end)
-is a candidate. A walk may end at another endpoint, at a junction, part-way along a branch
-once it reaches the body length, or after retracing its last branch when the body folds
-back along itself; a walk may also close on a hidden start when the two ends touch.
+endpoints, junction clusters, and the branches between them. Walks start at a visible
+endpoint (or, with none visible, at a forced node from hints or the distance-transform peak).
+Self-loop edges are traversed in **both** clockwise and counter-clockwise directions so loop
+orientation never depends on skeleton pixel scan order. At a junction, a walk may cross at
+most one already-used non-loop edge (forward-overlap sliding along a shared neck or parallel
+teardrop stalk up to body length $L$), or continue around a self-loop in the same direction,
+or—on non-loop branches only—fold back 180° (`retrace`). A walk may also end at another
+endpoint, at a junction, part-way along a branch once it reaches the body length, or close on
+a hidden start when the two ends touch.
 Candidates are resampled and rejected unless their length is within 75–115 % of the body
 length. Both head/tail assignments of each survivor are scored, lowest wins:
 
 - length deviation from the body length;
 - end type: a visible tip costs nothing, a short branch (no longer than the body half-width
   plus one pixel) a little, and a hidden end more — much more when that end was observed in
-  the previous frame, since a visible end rarely vanishes;
+  the previous frame, since a visible end rarely vanishes; leaving a real degree-1 tip unused
+  while inventing hidden ends adds `unusedTipCost`;
 - distance of each end from its role prediction, as a likelihood whose spread grows with the
   number of frames since the role was last observed;
-- loop orientation: the signed turning (head→tail) must keep the sign of the last trusted
-  centerline once both are clearly curved;
-- sharp turns taken inside a junction (bodies cross roughly straight).
+- loop chirality: the 3D right-hand-rule chirality (`rightHandChirality`, head→tail) must
+  keep the sign of the last trusted centerline once both are clearly curved;
+- sharp turns taken inside a junction (bodies cross roughly straight) and a small overlap
+  cost when sliding along a shared edge.
 
 The body length is the clean-frame baseline once it has 30 samples, otherwise the Sweep 0
 median; never the previous frame's output.
@@ -151,7 +162,7 @@ centerline is never reversed afterwards; orientation is enforced while S-1/B-1 c
 a real tip. A hypothesised hidden end updates the position but not the age, and velocity is
 kept only for an end observed in both preceding frames. On the next frame the predictor is
 rebuilt from stored frames in sweep order with the same rule (`loadPreviousFrameContext`),
-looking back up to 60 frames for each end's last observation. The signed turning of the
+looking back up to 60 frames for each end's last observation. The 3D right-hand chirality of the
 latest trusted centerline (a clean frame with two tips, or an S-1 route with two visible ends
 and a matching length) is kept in `CenterlineSweepState` as the orientation reference.
 

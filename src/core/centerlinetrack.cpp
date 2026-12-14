@@ -12,10 +12,16 @@ namespace {
 
 constexpr float kMinShapeSigma = 3.f;         // px per frame floor: mean midline displacement
 constexpr float kMinTipSigma = 3.f;           // px per frame floor: visible tip displacement
-constexpr float kLoopFlipCost = 3.f;          // loop direction reversing between frames
+constexpr float kChiralityFlipCost = 4.5f;    // max penalty for right-hand thumb reversal
+constexpr float kFreeChiralityStep = 0.28f;   // free |dCz| per sqrt(frame) during normal bending
+constexpr float kChiralityStepSigma = 0.16f;  // |dCz| scale above free step
+constexpr float kSameSignChiralityScale = 0.25f; // damping when thumb keeps the same UP/DOWN sign
+constexpr float kChiralitySignRamp = 0.35f;   // min(|a|, |b|) where opposite-sign weight reaches 1.0
+constexpr float kWholeTurnMinPole = 0.25f;    // min(max(+Cz), max(-Cz)) in one self-contact turn to flag a flip
+constexpr float kWholeTurnFullPole = 0.50f;   // minPole at which full whole-turn flip floor applies
 constexpr float kVanishCost = 3.f;            // a visible end becoming hidden
 constexpr float kAppearCost = 1.5f;           // a hidden end becoming visible
-constexpr float kLoopMinTurning = 0.75f * static_cast<float>(CV_PI);
+constexpr float kCrossingHandoffDiscount = 2.5f; // visibility discount when ends meet via overlap with steady Cz
 constexpr int   kMaxOptionsPerFrame = 30;
 constexpr float kSkipCost = 6.f;              // leaving one frame out of a bridge sequence
 constexpr int   kMaxSkip = 3;                 // consecutive frames a bridge may skip
@@ -49,28 +55,53 @@ struct State {
     RouteEndKind frontKind = RouteEndKind::ObservedTip;
     RouteEndKind backKind = RouteEndKind::ObservedTip;
     float unary = 0.f;
-    float turning = 0.f;
+    float chirality = 0.f;   // 3D right-hand-rule thumb C_z in ~[-1, +1]
     int option = -1;         // index into the frame's route options; -1 for a clean centerline
     bool reversed = false;   // relative to the option's (or clean centerline's) stored order
+    bool overlap = false;    // route crosses/slides along a shared overlapping segment
     QString summary;
 };
 
 State makeState(std::vector<cv::Point2f> pts, RouteEndKind front, RouteEndKind back,
-                float unary, int option, bool reversed, const QString& summary)
+                float unary, int option, bool reversed, const QString& summary,
+                bool overlap = false)
 {
     State s;
     s.pts = std::move(pts);
     s.frontKind = front;
     s.backKind = back;
     s.unary = unary;
-    s.turning = signedTurning(s.pts);
+    s.chirality = rightHandChirality(s.pts);
     s.option = option;
     s.reversed = reversed;
+    s.overlap = overlap;
     s.summary = summary;
     return s;
 }
 
 bool visible(RouteEndKind k) { return k != RouteEndKind::Hidden; }
+
+// 3D right-hand-rule chirality step cost between states a and b across `frames`
+// frames: a worm's right-hand thumb C_z evolves smoothly during normal bending
+// (|dCz| <= ~0.28/frame). An abrupt jump across zero (+0.75 -> -0.07) or sudden
+// chirality reversal is penalized smoothly up to a bounded cap so genuine neck
+// crossings remain solvable while fake omega swaps cannot slip past zero.
+float chiralityStepCost(const State& a, const State& b, int frames)
+{
+    const float k = std::sqrt(static_cast<float>(std::max(1, frames)));
+    const float dCz = std::abs(b.chirality - a.chirality);
+    const float freeStep = kFreeChiralityStep * k;
+    if (dCz <= freeStep) return 0.f;
+    const float excess = (dCz - freeStep) / (kChiralityStepSigma * k);
+    const float base = std::min(kChiralityFlipCost, 0.5f * excess * excess);
+    float signScale = kSameSignChiralityScale;
+    if (a.chirality * b.chirality < 0.f) {
+        const float minAbs = std::min(std::abs(a.chirality), std::abs(b.chirality));
+        const float flipFrac = std::min(1.f, minAbs / kChiralitySignRamp);
+        signScale = kSameSignChiralityScale + (1.f - kSameSignChiralityScale) * flipFrac;
+    }
+    return signScale * base;
+}
 
 // Cost of moving from state a to state b across `frames` frames.
 float transitionCost(const State& a, const State& b, int frames, const BridgeMotionScale& scale)
@@ -91,16 +122,30 @@ float transitionCost(const State& a, const State& b, int frames, const BridgeMot
     cost += endCost(a.pts.front(), a.frontKind, b.pts.front(), b.frontKind);
     cost += endCost(a.pts.back(), a.backKind, b.pts.back(), b.backKind);
     // A visible end rarely vanishes, and a hidden one rarely reappears, from one
-    // frame to the next; a head/tail swap needs both at once.
+    // frame to the next. During a real omega-turn crossing, however, the visible
+    // tip slides into the junction while the obscured tip emerges from the same
+    // crossing zone via overlap sliding with a steady right-hand thumb C_z.
     auto visibilityCost = [](RouteEndKind from, RouteEndKind to) {
         if (visible(from) && !visible(to)) return kVanishCost;
         if (!visible(from) && visible(to)) return kAppearCost;
         return 0.f;
     };
-    cost += visibilityCost(a.frontKind, b.frontKind) + visibilityCost(a.backKind, b.backKind);
-    if (std::abs(a.turning) >= kLoopMinTurning && std::abs(b.turning) >= kLoopMinTurning &&
-        a.turning * b.turning < 0.f)
-        cost += kLoopFlipCost;
+    float visCost = visibilityCost(a.frontKind, b.frontKind) + visibilityCost(a.backKind, b.backKind);
+    const bool simultaneousHandoff =
+        (visible(a.frontKind) && !visible(b.frontKind) && !visible(a.backKind) && visible(b.backKind)) ||
+        (!visible(a.frontKind) && visible(b.frontKind) && visible(a.backKind) && !visible(b.backKind));
+    const float dCz = std::abs(b.chirality - a.chirality);
+    if (simultaneousHandoff && a.overlap && b.overlap &&
+        a.chirality * b.chirality >= 0.f && dCz <= kFreeChiralityStep * k) {
+        const float meetRadius = 3.0f * scale.tipSigma * k;
+        const float sepA = static_cast<float>(cv::norm(a.pts.front() - a.pts.back()));
+        const float sepB = static_cast<float>(cv::norm(b.pts.front() - b.pts.back()));
+        if (sepA <= meetRadius && sepB <= meetRadius) {
+            visCost = std::max(0.f, visCost - kCrossingHandoffDiscount);
+        }
+    }
+    cost += visCost;
+    cost += chiralityStepCost(a, b, frames);
     return cost;
 }
 
@@ -210,10 +255,64 @@ GapSolution solveGap(const State* left, int leftFrame,
         }
     };
 
+    // Whole-turn right-hand-rule persistence floor: across any unbroken
+    // SelfCrossed run (including its entry and exit states), flipping the
+    // right-hand thumb from strongly UP to strongly DOWN must pay at least the
+    // chirality flip penalty once — preventing a swapped path from drifting C_z
+    // across zero in several small steps, without double-counting flips already
+    // paid on a single frame.
+    auto wholeTurnChiralityDeficit = [&](int endState) -> float {
+        if (!std::isfinite(cost[m][endState])) return 0.f;
+        struct NodeRef {
+            const State* st = nullptr;
+            int frame = -1;
+            bool selfCrossed = false;
+        };
+        std::vector<NodeRef> path;
+        int a = m, s = endState;
+        while (a >= 0 && s >= 0) {
+            const bool sc = (a < m && frames[active[a]]->kind == FrameKind::SelfCrossed);
+            path.push_back({&stateAt(a, s), frameAt(a), sc});
+            const auto [p, q] = back[a][s];
+            a = p;
+            s = q;
+        }
+        if (left) path.push_back({left, leftFrame, false});
+        std::reverse(path.begin(), path.end());
+
+        float totalDeficit = 0.f;
+        const int L = static_cast<int>(path.size());
+        int i = 0;
+        while (i < L) {
+            if (!path[i].selfCrossed) { ++i; continue; }
+            const int runStart = std::max(0, i - 1);
+            while (i < L && path[i].selfCrossed) ++i;
+            const int runEnd = std::min(L - 1, i);
+            float maxPos = 0.f, maxNeg = 0.f, paid = 0.f;
+            for (int r = runStart; r <= runEnd; ++r) {
+                const float cz = path[r].st->chirality;
+                if (cz > maxPos) maxPos = cz;
+                if (-cz > maxNeg) maxNeg = -cz;
+                if (r > runStart) {
+                    paid += chiralityStepCost(*path[r - 1].st, *path[r].st,
+                                              path[r].frame - path[r - 1].frame);
+                }
+            }
+            const float minPole = std::min(maxPos, maxNeg);
+            if (minPole > kWholeTurnMinPole) {
+                const float t = std::min(1.f, (minPole - kWholeTurnMinPole) /
+                                              (kWholeTurnFullPole - kWholeTurnMinPole));
+                const float required = kChiralityFlipCost * t;
+                totalDeficit += std::max(0.f, required - paid);
+            }
+        }
+        return totalDeficit;
+    };
+
     if (right) {
         if (m == 0 && !left) return sol;
-        sol.costSame = cost[m][0];
-        sol.costReversed = cost[m][1];
+        sol.costSame = cost[m][0] + wholeTurnChiralityDeficit(0);
+        sol.costReversed = cost[m][1] + wholeTurnChiralityDeficit(1);
         sol.rightReversed = sol.costReversed < sol.costSame;
         const int best = sol.rightReversed ? 1 : 0;
         if (!std::isfinite(cost[m][best])) return sol;
@@ -592,20 +691,26 @@ TrackPassResult processTrackContinuity(const CenterlineFrameContext& ctx,
             std::vector<int> order(fi.routes.options.size());
             std::iota(order.begin(), order.end(), 0);
             auto unary = [&](const RouteOption& o) {
-                return o.lengthCost + o.junctionCost + routeEndCost(o.startKind) + routeEndCost(o.endKind) +
-                       (o.retrace ? routeRetraceCost() : 0.f);
+                return o.lengthCost + o.junctionCost + o.unusedTipCost +
+                       routeEndCost(o.startKind) + routeEndCost(o.endKind) +
+                       (o.retrace ? routeRetraceCost() : 0.f) +
+                       (o.overlap ? routeOverlapCost() : 0.f);
             };
             std::sort(order.begin(), order.end(), [&](int a, int b) {
                 return unary(fi.routes.options[a]) < unary(fi.routes.options[b]);
             });
             std::vector<int> kept;
             for (int o : order) {
-                const auto& pts = fi.routes.options[o].points;
+                const RouteOption& opt = fi.routes.options[o];
+                const auto& pts = opt.points;
                 bool duplicate = false;
                 for (int k : kept) {
-                    const auto& other = fi.routes.options[k].points;
-                    duplicate |= meanDistance(pts, other) < optionDedupDistance ||
-                                 meanDistance(pts, reversedPoints(other)) < optionDedupDistance;
+                    const RouteOption& otherOpt = fi.routes.options[k];
+                    const auto& other = otherOpt.points;
+                    const bool sameKinds = (opt.startKind == otherOpt.startKind && opt.endKind == otherOpt.endKind);
+                    const bool revKinds = (opt.startKind == otherOpt.endKind && opt.endKind == otherOpt.startKind);
+                    duplicate |= (sameKinds && meanDistance(pts, other) < optionDedupDistance) ||
+                                 (revKinds && meanDistance(pts, reversedPoints(other)) < optionDedupDistance);
                 }
                 if (duplicate) continue;
                 kept.push_back(o);
@@ -617,9 +722,9 @@ TrackPassResult processTrackContinuity(const CenterlineFrameContext& ctx,
                     .arg(opt.path).arg(opt.length, 0, 'f', 1)
                     .arg(routeEndKindName(opt.startKind), routeEndKindName(opt.endKind))
                     .arg(unary(opt), 0, 'f', 2);
-                fi.states.push_back(makeState(opt.points, opt.startKind, opt.endKind, unary(opt), o, false, summary));
+                fi.states.push_back(makeState(opt.points, opt.startKind, opt.endKind, unary(opt), o, false, summary, opt.overlap));
                 fi.states.push_back(makeState(reversedPoints(opt.points), opt.endKind, opt.startKind,
-                                              unary(opt), o, true, summary + QStringLiteral(" reversed")));
+                                              unary(opt), o, true, summary + QStringLiteral(" reversed"), opt.overlap));
             }
         }
         gap.sol = solveGap(gap.leftAnchor >= 0 ? &leftState : nullptr, leftFrame,
@@ -751,7 +856,7 @@ TrackPassResult processTrackContinuity(const CenterlineFrameContext& ctx,
                     if (sign < 0) {
                         st.pts = reversedPoints(st.pts);
                         std::swap(st.frontKind, st.backKind);
-                        st.turning = -st.turning;
+                        st.chirality = -st.chirality;
                     }
                     const std::vector<cv::Point2f> rawBridgePts = st.pts;
                     const bool bridgeSmoothed =
@@ -791,7 +896,7 @@ TrackPassResult processTrackContinuity(const CenterlineFrameContext& ctx,
                     rec.finalCenterline = st.pts;
                     rec.initialArcLength = resampledArcLength(rawBridgePts, ctx.nPts);
                     rec.finalArcLength = resampledArcLength(st.pts, ctx.nPts);
-                    rec.finalTurningAngle = st.turning;
+                    rec.finalTurningAngle = signedTurning(st.pts);
                     rec.d3RouteDebugAvailable = true;
                     rec.d3RouteStartIsHead = true;
                     rec.d3RouteStart = st.pts.front();

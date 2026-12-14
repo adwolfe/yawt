@@ -17,13 +17,14 @@ constexpr float kLengthSigmaFraction = 0.08f;
 constexpr float kShortBranchCost = 1.5f;
 constexpr float kHiddenEndCost = 1.5f;         // an end that was already hidden or is unknown
 constexpr float kVanishingEndCost = 4.f;       // an end observed last frame now claimed hidden
-constexpr float kRetraceCost = 1.0f;
+constexpr float kRetraceCost = 2.5f;           // 180-deg U-turn fold-back along the same branch
+constexpr float kOverlapCost = 0.5f;           // sliding forward over an overlapping body segment
+constexpr float kUnusedTipCost = 1.5f;         // leaving a real observed tip unused by a route
 constexpr float kOrientationMismatchCost = 6.f;
-// A route must turn at least this much for its sense of rotation to count;
-// the reference needs less, since a C-shaped body entering contact already
-// fixes which way the closing loop turns.
-constexpr float kOrientationMinTurning = 0.75f * static_cast<float>(CV_PI);
-constexpr float kOrientationMinReferenceTurning = 0.5f * static_cast<float>(CV_PI);
+// Right-hand chirality thresholds for standalone route selection:
+// |C_z| ~ 0.35 corresponds to a moderate ~40-deg bend; ~0.55 to a deep curl/loop.
+constexpr float kOrientationMinChirality = 0.50f;
+constexpr float kOrientationMinReferenceChirality = 0.35f;
 constexpr float kJunctionTurnWeight = 1.f;
 constexpr float kLabelingMargin = 1.f;          // continuity margin that fixes the head/tail labeling
 constexpr float kForcedNodeMinSeparation = 4.f;  // px from an observed endpoint
@@ -213,6 +214,7 @@ struct RawRoute {
     WalkEnd start;
     WalkEnd end;
     bool retrace = false;
+    bool overlap = false;
     QString path;
 };
 
@@ -259,6 +261,29 @@ float signedTurning(const std::vector<cv::Point2f>& points)
         total += angleBetween(v1, v2);
     }
     return total;
+}
+
+float rightHandChirality(const std::vector<cv::Point2f>& points)
+{
+    // Dimensionless 3D right-hand-rule chirality: sum of the z-components of
+    // consecutive unit-tangent cross products (the binormal / thumb vector
+    // t_{i-1} x t_i = sin(dtheta)), normalized by 2*pi so a smooth 360-deg CCW
+    // loop is ~+1.0, 180-deg ~+0.5, straight/S-curve ~0.0, and CW is negative.
+    // Smooth, scale-invariant, exact-antisymmetric under reversal, and free of
+    // +-pi branch-cut jumps at sharp skeleton kinks or 180-deg retraces.
+    const size_t n = points.size();
+    if (n < 3) return 0.f;
+    double crossSum = 0.0;
+    for (size_t i = 2; i < n; ++i) {
+        const cv::Point2f v1 = points[i - 1] - points[i - 2];
+        const cv::Point2f v2 = points[i] - points[i - 1];
+        const double l1 = cv::norm(v1);
+        const double l2 = cv::norm(v2);
+        if (l1 < 1e-6 || l2 < 1e-6) continue;
+        crossSum += (static_cast<double>(v1.x) * static_cast<double>(v2.y) -
+                     static_cast<double>(v1.y) * static_cast<double>(v2.x)) / (l1 * l2);
+    }
+    return static_cast<float>(crossSum / (2.0 * CV_PI));
 }
 
 RouteEnumeration enumerateSelfCrossedRoutes(const RouteSelectionInput& input)
@@ -348,10 +373,11 @@ RouteEnumeration enumerateSelfCrossedRoutes(const RouteSelectionInput& input)
         return leadsToJunction && polylineLength(pts) <= std::max(3.f, halfWidth + 1.f)
             ? RouteEndKind::ShortBranch : RouteEndKind::ObservedTip;
     };
-    auto edgePoints = [&](int edgeId, int fromNode) {
+    auto edgePoints = [&](int edgeId, int fromNode, bool reverseSelfLoop = false) {
         const auto& edge = rg.edges[edgeId];
         std::vector<cv::Point2f> pts;
-        const bool forward = edge.a == fromNode;
+        const bool isSelfLoop = (edge.a == edge.b);
+        const bool forward = isSelfLoop ? !reverseSelfLoop : (edge.a == fromNode);
         for (int k = 0; k < static_cast<int>(edge.pixels.size()); ++k) {
             const int p = forward ? edge.pixels[k] : edge.pixels[edge.pixels.size() - 1 - k];
             pts.push_back(video(p));
@@ -365,6 +391,16 @@ RouteEnumeration enumerateSelfCrossedRoutes(const RouteSelectionInput& input)
         for (const auto& p : src)
             if (dst.empty() || cv::norm(dst.back() - p) > 1e-4) dst.push_back(p);
     };
+
+    // Count real observed endpoints (excluding tiny short-branch stubs) so
+    // routes that invent hidden ends while ignoring genuine visible tips pay a penalty.
+    std::vector<int> realObservedGraphIndices;
+    for (int id = 0; id < static_cast<int>(rg.nodes.size()); ++id) {
+        if (rg.nodes[id].kind == RouteGraph::NodeKind::Endpoint &&
+            endpointKind(id) == RouteEndKind::ObservedTip) {
+            realObservedGraphIndices.push_back(rg.nodes[id].rep);
+        }
+    }
 
     std::vector<RawRoute> raw;
     std::vector<int> starts;
@@ -390,15 +426,15 @@ RouteEnumeration enumerateSelfCrossedRoutes(const RouteSelectionInput& input)
         std::vector<int> junctions;
         QString path = QString::number(start);
 
-        std::function<void(int, std::vector<cv::Point2f>&, int)> walk =
-            [&](int node, std::vector<cv::Point2f>& pts, int lastEdge) {
+        std::function<void(int, std::vector<cv::Point2f>&, int, bool, bool)> walk =
+            [&](int node, std::vector<cv::Point2f>& pts, int lastEdge, bool lastSelfLoopRev, bool usedOverlap) {
             if (static_cast<int>(raw.size()) >= kMaxCandidates) return;
             const float len = polylineLength(pts);
             const auto kind = rg.nodes[node].kind;
             // A walk may close on a hidden start (a ring whose two ends touch).
             const bool closedOnHiddenStart = node == start && kind != RouteGraph::NodeKind::Endpoint;
             if ((node != start || closedOnHiddenStart) && lastEdge >= 0) {
-                RawRoute r{pts, junctions, startEnd, {}, false, path};
+                RawRoute r{pts, junctions, startEnd, {}, false, usedOverlap, path};
                 if (kind == RouteGraph::NodeKind::Endpoint) {
                     r.end.kind = endpointKind(node);
                     r.end.graphIndex = rg.nodes[node].rep;
@@ -406,40 +442,87 @@ RouteEnumeration enumerateSelfCrossedRoutes(const RouteSelectionInput& input)
                 }
                 raw.push_back(r);
                 if (kind == RouteGraph::NodeKind::Endpoint || closedOnHiddenStart) return;
-                // The body may fold back along the branch it just used.
-                if (kind == RouteGraph::NodeKind::Junction && len < truncateAt - 2.f) {
-                    auto [back, unused] = edgePoints(lastEdge, node);
-                    (void)unused;
-                    RawRoute folded{pts, junctions, startEnd, {}, true, path + QStringLiteral("~")};
-                    append(folded.points, truncatePolyline(back, truncateAt - len));
-                    raw.push_back(folded);
+                if (kind == RouteGraph::NodeKind::Junction && len < truncateAt - 2.f && !usedOverlap) {
+                    const float rem = truncateAt - len;
+                    // 1. Continue in the SAME direction around a self-loop
+                    // (tighter coiling past the junction) up to exact body length L.
+                    const bool lastSelfLoop = (rg.edges[lastEdge].a == rg.edges[lastEdge].b);
+                    if (lastSelfLoop) {
+                        const int junctionPtIdx = static_cast<int>(pts.size()) - 1;
+                        auto [cont, unused] = edgePoints(lastEdge, node, lastSelfLoopRev);
+                        (void)unused;
+                        RawRoute slid{pts, junctions, startEnd, {}, false, true,
+                                      path + QStringLiteral("+%1|").arg(lastEdge)};
+                        slid.junctionPointIndices.push_back(junctionPtIdx);
+                        append(slid.points, truncatePolyline(cont, rem));
+                        raw.push_back(std::move(slid));
+                    }
+                    // 2. Last-resort 180-deg fold-back along a non-loop branch
+                    // (collapsed parallel hairpin with no loop). Avoid folding
+                    // back inside a self-loop where a U-turn artificially cancels
+                    // the loop's signed turning angle.
+                    if (!lastSelfLoop) {
+                        auto [back, unused] = edgePoints(lastEdge, node, false);
+                        (void)unused;
+                        RawRoute folded{pts, junctions, startEnd, {}, true, false,
+                                        path + QStringLiteral("~")};
+                        append(folded.points, truncatePolyline(back, rem));
+                        raw.push_back(std::move(folded));
+                    }
                 }
             }
             for (int edgeId : rg.incident[node]) {
-                if (used[edgeId]) continue;
-                auto [seg, next] = edgePoints(edgeId, node);
-                std::vector<cv::Point2f> extended = pts;
-                const bool passThrough = lastEdge >= 0 && kind != RouteGraph::NodeKind::Endpoint;
-                if (passThrough) junctions.push_back(static_cast<int>(extended.size()) - 1);
-                append(extended, seg);
-                const float newLen = polylineLength(extended);
-                if (len < truncateAt && newLen >= truncateAt) {
-                    RawRoute cut{truncatePolyline(extended, truncateAt), junctions, startEnd, {}, false,
-                                 path + QStringLiteral(">%1|").arg(edgeId)};
-                    raw.push_back(cut);
+                const bool isSelfLoop = (rg.edges[edgeId].a == rg.edges[edgeId].b);
+                const bool isReuse = (used[edgeId] != 0);
+                if (isReuse) {
+                    // Allow crossing AT MOST ONE already-used non-loop edge at
+                    // a junction (never immediately U-turning along lastEdge):
+                    // this lets an omega turn cross a fused shared neck between
+                    // the loop and an unused visible tip, and lets an extended
+                    // teardrop slide parallel along a shared stalk to length L.
+                    if (usedOverlap || used[edgeId] > 1 || isSelfLoop || edgeId == lastEdge ||
+                        kind != RouteGraph::NodeKind::Junction) {
+                        continue;
+                    }
                 }
-                if (newLen <= 1.04f * maxLength) {
-                    used[edgeId] = 1;
-                    const QString savedPath = path;
-                    path += QStringLiteral(">%1").arg(next);
-                    walk(next, extended, edgeId);
-                    path = savedPath;
-                    used[edgeId] = 0;
+                // Traverse self-loop edges in BOTH directions (clockwise and
+                // counter-clockwise) so loop orientation never depends on
+                // arbitrary skeleton pixel scan order.
+                const int dirCount = isSelfLoop ? 2 : 1;
+                for (int d = 0; d < dirCount; ++d) {
+                    const bool revLoop = (d == 1);
+                    auto [seg, next] = edgePoints(edgeId, node, revLoop);
+                    std::vector<cv::Point2f> extended = pts;
+                    const bool passThrough = lastEdge >= 0 && kind != RouteGraph::NodeKind::Endpoint;
+                    if (passThrough) junctions.push_back(static_cast<int>(extended.size()) - 1);
+                    append(extended, seg);
+                    const float newLen = polylineLength(extended);
+                    const bool nextOverlap = usedOverlap || isReuse;
+                    if (len < truncateAt && newLen >= truncateAt) {
+                        RawRoute cut{truncatePolyline(extended, truncateAt), junctions, startEnd, {},
+                                     false, nextOverlap,
+                                     path + QStringLiteral("%1%2%3|")
+                                         .arg(isReuse ? QStringLiteral("+") : QStringLiteral(">"))
+                                         .arg(edgeId)
+                                         .arg(revLoop ? QStringLiteral("r") : QString())};
+                        raw.push_back(std::move(cut));
+                    }
+                    if (newLen <= 1.04f * maxLength) {
+                        ++used[edgeId];
+                        const QString savedPath = path;
+                        path += QStringLiteral("%1%2%3")
+                            .arg(isReuse ? QStringLiteral("+") : QStringLiteral(">"))
+                            .arg(next)
+                            .arg(revLoop ? QStringLiteral("r") : QString());
+                        walk(next, extended, edgeId, revLoop, nextOverlap);
+                        path = savedPath;
+                        --used[edgeId];
+                    }
+                    if (passThrough) junctions.pop_back();
                 }
-                if (passThrough) junctions.pop_back();
             }
         };
-        walk(start, initial, -1);
+        walk(start, initial, -1, false, false);
     }
     result.generated = static_cast<int>(raw.size());
     result.nodes = static_cast<int>(rg.nodes.size());
@@ -470,6 +553,19 @@ RouteEnumeration enumerateSelfCrossedRoutes(const RouteSelectionInput& input)
         o.startGraphIndex = r.start.graphIndex;
         o.endGraphIndex = r.end.graphIndex;
         o.retrace = r.retrace;
+        o.overlap = r.overlap;
+        // Penalize routes that leave real observed degree-1 tips unexplained
+        // while inventing hidden ends instead (e.g., ignoring a visible tail
+        // notch during an omega crossover).
+        int unusedRealTips = 0;
+        for (int tipGraphIdx : realObservedGraphIndices) {
+            if (tipGraphIdx != o.startGraphIndex && tipGraphIdx != o.endGraphIndex) {
+                ++unusedRealTips;
+            }
+        }
+        const int hiddenEnds = (o.startKind == RouteEndKind::Hidden ? 1 : 0) +
+                               (o.endKind == RouteEndKind::Hidden ? 1 : 0);
+        o.unusedTipCost = kUnusedTipCost * static_cast<float>(std::min(unusedRealTips, hiddenEnds));
         o.path = r.path;
         result.options.push_back(std::move(o));
     }
@@ -487,6 +583,7 @@ float routeEndCost(RouteEndKind kind)
 }
 
 float routeRetraceCost() { return kRetraceCost; }
+float routeOverlapCost() { return kOverlapCost; }
 
 QString routeEndKindName(RouteEndKind kind)
 {
@@ -517,7 +614,9 @@ RouteSelectionResult selectSelfCrossedRoute(const RouteSelectionInput& input)
 
     std::vector<RouteCandidate> scored;
     for (const RouteOption& o : routes.options) {
-        const float shared = o.lengthCost + o.junctionCost + (o.retrace ? kRetraceCost : 0.f);
+        const float shared = o.lengthCost + o.junctionCost + o.unusedTipCost +
+                             (o.retrace ? kRetraceCost : 0.f) +
+                             (o.overlap ? kOverlapCost : 0.f);
         for (int assignment = 0; assignment < 2; ++assignment) {
             RouteCandidate c;
             c.points = o.points;
@@ -528,13 +627,13 @@ RouteSelectionResult selectSelfCrossedRoute(const RouteSelectionInput& input)
                 std::swap(c.headKind, c.tailKind);
             }
             c.length = o.length;
-            c.turning = signedTurning(c.points);
+            c.turning = rightHandChirality(c.points);
             const float headCost = roleCost(c.points.front(), input.head, L);
             const float tailCost = roleCost(c.points.back(), input.tail, L);
             float orientationCost = 0.f;
             if (input.hasOrientationReference &&
-                std::abs(input.orientationReference) >= kOrientationMinReferenceTurning &&
-                std::abs(c.turning) >= kOrientationMinTurning &&
+                std::abs(input.orientationReference) >= kOrientationMinReferenceChirality &&
+                std::abs(c.turning) >= kOrientationMinChirality &&
                 c.turning * input.orientationReference < 0.f) {
                 orientationCost = kOrientationMismatchCost;
             }

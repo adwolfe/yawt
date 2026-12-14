@@ -9,6 +9,8 @@
 #include "debug/debugexporter.h"
 #include <QCoreApplication>
 #include <opencv2/imgproc.hpp>
+#include <algorithm>
+#include <cmath>
 #include <iostream>
 #include <map>
 #include <stdexcept>
@@ -646,6 +648,76 @@ int main(int argc, char** argv) {
         const int unresolvedWorm3c = runSequence(worm3Spec, 1100, 1135, {orientationFlip}, true);
         require(unresolvedSet1 + unresolvedSet2 + unresolvedWorm3a + unresolvedWorm3b + unresolvedWorm3c <= 6,
                 "too many unresolved self-crossed frames");
+
+        // ── Unit tests for 3D right-hand chirality, bidirectional self-loops,
+        // and shared-stalk forward-overlap sliding ──
+        {
+            // 1. rightHandChirality(): CCW loop > 0.85, exact antisymmetry on
+            // reversal, straight line == 0, and immunity to 180-deg fold-backs.
+            std::vector<cv::Point2f> ccwCircle;
+            constexpr int kN = 36;
+            for (int i = 0; i <= kN; ++i) {
+                const float theta = 2.f * static_cast<float>(CV_PI) * static_cast<float>(i) / static_cast<float>(kN);
+                ccwCircle.emplace_back(10.f * std::cos(theta), 10.f * std::sin(theta));
+            }
+            const float cCcw = Centerline::rightHandChirality(ccwCircle);
+            std::vector<cv::Point2f> cwCircle(ccwCircle.rbegin(), ccwCircle.rend());
+            const float cCw = Centerline::rightHandChirality(cwCircle);
+            require(cCcw > 0.85f && cCcw < 1.15f, "CCW circle rightHandChirality out of expected range");
+            require(std::abs(cCcw + cCw) < 1e-5f, "rightHandChirality is not exact-antisymmetric on reversal");
+
+            std::vector<cv::Point2f> straight;
+            for (int i = 0; i < 20; ++i) straight.emplace_back(static_cast<float>(i) * 2.f, 5.f);
+            require(std::abs(Centerline::rightHandChirality(straight)) < 1e-5f,
+                    "straight line rightHandChirality must be zero");
+
+            // A 180-deg fold-back appended to a C-curve must not invert or erase its chirality.
+            std::vector<cv::Point2f> cCurve;
+            for (int i = 0; i <= 18; ++i) {
+                const float theta = static_cast<float>(CV_PI) * static_cast<float>(i) / 18.f;
+                cCurve.emplace_back(10.f * std::cos(theta), 10.f * std::sin(theta));
+            }
+            const float cOpen = Centerline::rightHandChirality(cCurve);
+            std::vector<cv::Point2f> cWithRetrace = cCurve;
+            for (int i = 1; i <= 5; ++i) {
+                cWithRetrace.push_back(cCurve[cCurve.size() - 1 - i]);
+            }
+            const float cFolded = Centerline::rightHandChirality(cWithRetrace);
+            require(cOpen > 0.40f && cFolded > 0.20f,
+                    "180-deg fold-back retrace erased rightHandChirality sign");
+
+            // 2. Synthetic 1-tip lollipop skeleton (stalk + self-loop at junction J):
+            // verify both CW and CCW loop traversals are enumerated, AND when body
+            // length exceeds stalk+loop, forward-overlap sliding along the shared
+            // stalk produces an overlap candidate reaching body length.
+            cv::Mat lollipop = cv::Mat::zeros(60, 80, CV_8U);
+            cv::line(lollipop, {10, 30}, {32, 30}, cv::Scalar(255), 5);
+            cv::circle(lollipop, {46, 30}, 12, cv::Scalar(255), 5);
+            cv::Mat dt;
+            cv::distanceTransform(lollipop, dt, cv::DIST_L2, 5);
+            const auto skel = Centerline::buildSkeletonGraph(lollipop);
+            require(skel.endpointIndices.size() == 1, "synthetic lollipop skeleton should have 1 tip");
+            Centerline::RouteSelectionInput rin;
+            rin.graph = &skel;
+            rin.distTransform = dt;
+            rin.localBounds = {0, 0, lollipop.cols, lollipop.rows};
+            rin.observedTips.push_back({skel.endpointIndices[0], cv::Point2f(skel.points[skel.endpointIndices[0]])});
+            rin.bodyLength = 108.f; // stalk (~22) + loop (~75) + ~11 px overlap slide
+            rin.nPoints = 20;
+            const auto routes = Centerline::enumerateSelfCrossedRoutes(rin);
+            bool hasPosLoop = false, hasNegLoop = false, hasOverlap = false;
+            for (const auto& opt : routes.options) {
+                const float cz = Centerline::rightHandChirality(opt.points);
+                if (cz > 0.4f) hasPosLoop = true;
+                if (cz < -0.4f) hasNegLoop = true;
+                if (opt.overlap) hasOverlap = true;
+            }
+            require(hasPosLoop && hasNegLoop,
+                    "self-loop enumeration failed to emit both CW and CCW traversals");
+            require(hasOverlap,
+                    "self-loop enumeration failed to emit forward-overlap slide along shared stalk");
+        }
+
         std::cout << "Endpoint regression checks passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

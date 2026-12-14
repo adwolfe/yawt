@@ -1826,7 +1826,7 @@ if (frameRefLength > 0.f)
 if ((cleanWithTwoTips && debugRecord.branch == Debug::CenterlineBranch::D1CleanGraphPath) ||
     routeTrusted) {
     state.hasOrientationReference = true;
-    state.orientationReference = Centerline::signedTurning(centerline);
+    state.orientationReference = Centerline::rightHandChirality(centerline);
     debugRecord.decisions << QStringLiteral("orientation reference updated to %1")
                                  .arg(state.orientationReference, 0, 'f', 2);
 }

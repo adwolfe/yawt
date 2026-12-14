@@ -41,6 +41,14 @@ float roleCost(const cv::Point2f& point, const RolePrediction& prediction, float
 // and negated when the traversal direction is reversed.
 float signedTurning(const std::vector<cv::Point2f>& points);
 
+// Dimensionless 3D right-hand-rule chirality of an ordered polyline:
+//   C_z = sum(t_{i-1} x t_i)_z / (2*pi)
+// where t_i is the unit segment tangent (binormal / thumb vector = sin(dtheta)).
+// Smooth, scale-invariant, exact-negated on reversal, and free of +-pi branch-
+// cut jumps at sharp skeleton kinks or 180-deg retraces (~+1.0 for a smooth
+// 360-deg CCW loop, ~-1.0 for CW, 0.0 for straight or balanced S).
+float rightHandChirality(const std::vector<cv::Point2f>& points);
+
 /**
  * @brief Inputs for choosing a centerline through a self-crossed skeleton.
  *
@@ -101,9 +109,11 @@ struct RouteOption {
     int startGraphIndex = -1;   // skeleton index for a visible end, else -1
     int endGraphIndex = -1;
     bool retrace = false;
+    bool overlap = false;       // terminal forward slide over an already-used edge
     float length = 0.f;         // resampled arc length
     float lengthCost = 0.f;     // deviation from body length
     float junctionCost = 0.f;   // sharp turns inside junctions
+    float unusedTipCost = 0.f;  // penalty for leaving real observed tips unexplained
     QString path;
 };
 
@@ -123,6 +133,7 @@ RouteEnumeration enumerateSelfCrossedRoutes(const RouteSelectionInput& input);
 // Per-end cost of a route end, independent of role history.
 float routeEndCost(RouteEndKind kind);
 float routeRetraceCost();
+float routeOverlapCost();
 QString routeEndKindName(RouteEndKind kind);
 
 // Length window accepted for a self-crossed route, as fractions of body length.
