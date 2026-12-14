@@ -894,30 +894,39 @@ Tracking::DetectedBlob WormTracker::selectBestBlobCandidate(const QList<Tracking
         return invalidBlob;
     }
 
-    // Default to largest blob (blobs are already sorted by area in findPlausibleBlobsInRoi)
-    Tracking::DetectedBlob bestCandidate = blobs.first();
-
-    // While TrackingMerged, prefer the candidate that actually overlaps m_lastFullBlob
-    // (preventing a nearby passerby worm from stealing focus if the anchor drifted).
+    // While TrackingMerged, restrict candidates to blobs that overlap m_lastFullBlob
+    // (if any exist) so an unrelated non-overlapping passerby worm cannot steal focus if
+    // the anchor drifted, without bypassing the per-worm m_lastPrimaryBlob distance check
+    // when the merged blob splits into multiple overlapping children.
+    const QList<Tracking::DetectedBlob>* candidatePool = &blobs;
+    QList<Tracking::DetectedBlob> overlappingFullBlobs;
+    QList<Tracking::DetectedBlob> overlappingPrimaryBlobs;
     if (m_currentState == Tracking::TrackerState::TrackingMerged && m_lastFullBlob.isValid) {
-        double bestOverlapArea = 0.0;
-        Tracking::DetectedBlob overlappingBlob;
-        overlappingBlob.isValid = false;
         for (const Tracking::DetectedBlob& currentBlob : blobs) {
             if (!currentBlob.isValid) continue;
             const QRectF inter = m_lastFullBlob.boundingBox.intersected(currentBlob.boundingBox);
-            const double overlapArea = (inter.width() > 0.0 && inter.height() > 0.0)
-                                           ? (inter.width() * inter.height())
-                                           : 0.0;
-            if (overlapArea > bestOverlapArea) {
-                bestOverlapArea = overlapArea;
-                overlappingBlob = currentBlob;
+            if (inter.width() > 0.0 && inter.height() > 0.0) {
+                overlappingFullBlobs.append(currentBlob);
             }
         }
-        if (overlappingBlob.isValid) {
-            return overlappingBlob;
+        if (!overlappingFullBlobs.isEmpty()) {
+            candidatePool = &overlappingFullBlobs;
+            if (m_lastPrimaryBlob.isValid) {
+                for (const Tracking::DetectedBlob& currentBlob : overlappingFullBlobs) {
+                    const QRectF inter = m_lastPrimaryBlob.boundingBox.intersected(currentBlob.boundingBox);
+                    if (inter.width() > 0.0 && inter.height() > 0.0) {
+                        overlappingPrimaryBlobs.append(currentBlob);
+                    }
+                }
+                if (!overlappingPrimaryBlobs.isEmpty()) {
+                    candidatePool = &overlappingPrimaryBlobs;
+                }
+            }
         }
     }
+
+    // Default to largest blob in the candidate pool (blobs are sorted by area in findPlausibleBlobsInRoi)
+    Tracking::DetectedBlob bestCandidate = candidatePool->first();
 
     // If we have previous tracking info, refine selection
     if (m_lastPrimaryBlob.isValid) {
@@ -925,7 +934,7 @@ Tracking::DetectedBlob WormTracker::selectBestBlobCandidate(const QList<Tracking
         Tracking::DetectedBlob closestBlob;
         closestBlob.isValid = false;
 
-        for (const Tracking::DetectedBlob& currentBlob : blobs) {
+        for (const Tracking::DetectedBlob& currentBlob : *candidatePool) {
             if (currentBlob.isValid) {
                 double sqDist = Tracking::sqDistance(m_lastPrimaryBlob.centroid, currentBlob.centroid);
                 if (sqDist < minSqDist) {

@@ -446,6 +446,68 @@ void testImmediateRemergeAfterSplitEntersMerged()
             "finished in TrackingSingle after second split");
 }
 
+// Scenario 8: Two worms touch briefly and separate where one worm has a noticeably larger
+// bounding-box overlap with the previous merged bounding box than the other (e.g., diagonal
+// right worm vs compact left worm, as in S4_N2-0_0001_cropped frames 934->933).
+// Each tracker must choose its own nearest child via m_lastPrimaryBlob at PausedForSplit
+// instead of both preferring the child with larger m_lastFullBlob bbox overlap.
+void testSplitPreservesPerWormAnchorOverLargerBboxOverlap()
+{
+    const cv::Size sz(300, 300);
+    std::vector<cv::Mat> frames;
+    for (int f = 0; f < 16; ++f) {
+        cv::Mat img = cv::Mat::zeros(sz, CV_8UC1);
+        // Left worm: compact horizontal body around (142, 162), bbox ~23x7 (small bbox overlap)
+        drawWorm(img, {134, 162}, {150, 162}, 7);
+        // Right worm: diagonal body around (171, 147), bbox ~29x21 (much larger bbox overlap
+        // with the merged bounding box, even when clipped to the left tracker's 64x64 ROI)
+        drawWorm(img, {160, 154}, {182, 140}, 7);
+        if (f >= 6 && f <= 9) {
+            // Brief contact bridge connecting the two worms into one merged blob
+            drawWorm(img, {149, 161}, {161, 153}, 5);
+        }
+        frames.push_back(img);
+    }
+
+    // 64x64 ROI matches the typical worm search window where the 2-worm merged cluster touches
+    // the far edge while each tracker keeps its persisting anchor on its own worm.
+    const QRectF leftInit(142 - 32, 162 - 32, 64, 64);
+    const QRectF rightInit(171 - 32, 147 - 32, 64, 64);
+
+    auto runAndCapturePreferred = [&](int wormId, const QRectF& initWin) {
+        Tracking::DetectedBlob chosenAtSplit;
+        chosenAtSplit.isValid = false;
+        int splitFrame = -1;
+        auto log = runSingleTracker(wormId, frames, initWin,
+            [&](int fn, const QList<Tracking::DetectedBlob>& cands) {
+                splitFrame = fn;
+                return cands.isEmpty() ? Tracking::DetectedBlob{} : cands.first();
+            });
+        for (const auto& rec : log) {
+            if (rec.state == Tracking::TrackerState::PausedForSplit) {
+                chosenAtSplit = rec.primary;
+                splitFrame = rec.frame;
+                break;
+            }
+        }
+        return std::make_pair(splitFrame, chosenAtSplit);
+    };
+
+    const auto [leftSplitFrame, leftChosen] = runAndCapturePreferred(1, leftInit);
+    const auto [rightSplitFrame, rightChosen] = runAndCapturePreferred(2, rightInit);
+
+    require(leftSplitFrame == 10,
+            "left worm should detect split at frame 10 (got " + std::to_string(leftSplitFrame) + ")");
+    require(rightSplitFrame == 10,
+            "right worm should detect split at frame 10 (got " + std::to_string(rightSplitFrame) + ")");
+    require(leftChosen.isValid && leftChosen.centroid.x() < 154.0,
+            "left tracker must prefer left child at split, not larger-overlap right child (got x=" +
+                std::to_string(leftChosen.centroid.x()) + ")");
+    require(rightChosen.isValid && rightChosen.centroid.x() > 160.0,
+            "right tracker must prefer right child at split (got x=" +
+                std::to_string(rightChosen.centroid.x()) + ")");
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -459,6 +521,7 @@ int main(int argc, char** argv)
         testBoundaryExitDoesNotJumpToNearbyWorm();
         testBoundaryExitAndReentryAtSameEdge();
         testImmediateRemergeAfterSplitEntersMerged();
+        testSplitPreservesPerWormAnchorOverLargerBboxOverlap();
     } catch (const std::exception& ex) {
         std::cerr << ex.what() << std::endl;
         return 1;
