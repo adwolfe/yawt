@@ -55,6 +55,10 @@ public:
     // cleanly separable from single-worm metrics. Default false.
     void setEstimateMergedCenterlines(bool enable);
     bool estimateMergedCenterlines() const;
+    // When true, doWork() skips Passes 1-3 and runs only cross-worm Pass 4
+    // against already-settled single-worm centerlines in storage. Used by
+    // TrackingManager after parallel per-worm threads finish.
+    void setMergePassOnly(bool mergeOnly);
     void setFps(double fps);
     // Fraction of within-window steps allowed to point against the majority direction
     // before the segment is considered ambiguous and skipped (0 = any reversal skips,
@@ -104,6 +108,7 @@ private:
     bool m_clearBaselinesAtStart = true;
     bool m_skipMergedFrames = true;
     bool m_estimateMergedCenterlines = false;
+    bool m_mergePassOnly = false;
     double m_fps = 25.0;
     float m_maxReversalFraction = 0.25f;
     bool m_smoothCenterline = true;

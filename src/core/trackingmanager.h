@@ -124,6 +124,7 @@ public:
     void setCenterlineEnabled(bool enabled);
     bool lastCenterlinePassRan() const { return m_lastCenterlinePassRan; }
     void setSkipMergedFrames(bool skip);
+    void setEstimateMergedCenterlines(bool enable);
     void setSmoothCenterline(bool smooth);
     void setMaxReversalFraction(float fraction);
     void setLoadedRunContext(const QString& videoPath,
@@ -366,6 +367,8 @@ private:
     bool m_centerlineEnabled = true;
     bool m_lastCenterlinePassRan = false;
     bool m_skipMergedFrames = true;
+    bool m_estimateMergedCenterlines = false;
+    bool m_runningMergeCenterlinePass = false;
     bool m_smoothCenterline = true;
     float m_maxReversalFraction = 0.25f;
     QMap<int, QList<int>> m_headTailSwapData;     // net (XOR) swaps per worm

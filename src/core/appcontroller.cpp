@@ -579,6 +579,7 @@ void AppController::onDialogBeginRequested()
     if (m_trackingDialog) {
         m_manager->setCenterlineEnabled(m_trackingDialog->computeCenterlineChecked());
         m_manager->setSkipMergedFrames(m_trackingDialog->skipMergedFramesChecked());
+        m_manager->setEstimateMergedCenterlines(m_trackingDialog->estimateMergedCenterlinesChecked());
         m_manager->setSmoothCenterline(m_trackingDialog->smoothCenterlineChecked());
     }
 

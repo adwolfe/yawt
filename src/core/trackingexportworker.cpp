@@ -265,7 +265,7 @@ QByteArray buildWorksheetXml(const QList<WorkbookRow>& rows)
     return xmlData;
 }
 
-QByteArray buildWorkbookXml()
+QByteArray buildWorkbookXml(bool includeMergedSheet)
 {
     QByteArray xmlData;
     QBuffer buffer(&xmlData);
@@ -297,6 +297,14 @@ QByteArray buildWorkbookXml()
     xml.writeAttribute("name", "Centerlines");
     xml.writeAttribute("sheetId", "4");
     xml.writeAttribute("r:id", "rId4");
+
+    if (includeMergedSheet) {
+        xml.writeEmptyElement("sheet");
+        xml.writeAttribute("name", "Centerlines (with Merges)");
+        xml.writeAttribute("sheetId", "5");
+        xml.writeAttribute("r:id", "rId5");
+    }
+
     xml.writeEndElement();
     xml.writeEndElement();
     xml.writeEndDocument();
@@ -304,7 +312,7 @@ QByteArray buildWorkbookXml()
     return xmlData;
 }
 
-QByteArray buildWorkbookRelsXml()
+QByteArray buildWorkbookRelsXml(bool includeMergedSheet)
 {
     QByteArray xmlData;
     QBuffer buffer(&xmlData);
@@ -335,8 +343,15 @@ QByteArray buildWorkbookRelsXml()
     xml.writeAttribute("Type", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet");
     xml.writeAttribute("Target", "worksheets/sheet4.xml");
 
+    if (includeMergedSheet) {
+        xml.writeEmptyElement("Relationship");
+        xml.writeAttribute("Id", "rId5");
+        xml.writeAttribute("Type", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet");
+        xml.writeAttribute("Target", "worksheets/sheet5.xml");
+    }
+
     xml.writeEmptyElement("Relationship");
-    xml.writeAttribute("Id", "rId5");
+    xml.writeAttribute("Id", includeMergedSheet ? "rId6" : "rId5");
     xml.writeAttribute("Type", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles");
     xml.writeAttribute("Target", "styles.xml");
 
@@ -447,7 +462,7 @@ QByteArray buildStylesXml()
     return xmlData;
 }
 
-QByteArray buildContentTypesXml()
+QByteArray buildContentTypesXml(bool includeMergedSheet)
 {
     QByteArray xmlData;
     QBuffer buffer(&xmlData);
@@ -489,6 +504,13 @@ QByteArray buildContentTypesXml()
     xml.writeEmptyElement("Override");
     xml.writeAttribute("PartName", "/xl/worksheets/sheet4.xml");
     xml.writeAttribute("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml");
+
+    if (includeMergedSheet) {
+        xml.writeEmptyElement("Override");
+        xml.writeAttribute("PartName", "/xl/worksheets/sheet5.xml");
+        xml.writeAttribute("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml");
+    }
+
     xml.writeEndElement();
     xml.writeEndDocument();
 
@@ -754,6 +776,43 @@ bool TrackingExportWorker::outputTracksToWorkbook(const Tracking::AllWormTracks&
     }
     centerlineRows.append(centerlineHeader);
 
+    // Separable 5th sheet ("Centerlines (with Merges)") is included whenever
+    // the run contains any Pass 4 merge-estimated centerlines, while sheet 4
+    // ("Centerlines") always remains strictly single-worm only.
+    QList<WorkbookRow> centerlineWithMergesRows;
+    WorkbookRow mergedHeader{
+        stringCell("WormID"),
+        stringCell("SourceItemID"),
+        stringCell("Frame"),
+        stringCell("Source"),
+        stringCell("TipToTipDistance")
+    };
+    for (int pointIndex = 1; pointIndex <= 10; ++pointIndex) {
+        mergedHeader.append(stringCell(QString("Point%1X").arg(pointIndex)));
+        mergedHeader.append(stringCell(QString("Point%1Y").arg(pointIndex)));
+    }
+    centerlineWithMergesRows.append(mergedHeader);
+    bool hasMergedCenterlines = false;
+
+    auto appendPointColumns = [](WorkbookRow& row, const QList<QPointF>& pts) {
+        const double distance = tipToTipDistance(pts);
+        if (distance >= 0.0) {
+            row.append(numberCell(QString::number(distance, 'f', 4)));
+        } else {
+            row.append(stringCell(""));
+        }
+        for (int pointIndex = 0; pointIndex < 10; ++pointIndex) {
+            if (pointIndex < pts.size()) {
+                const QPointF& p = pts.at(pointIndex);
+                row.append(numberCell(QString::number(p.x(), 'f', 4)));
+                row.append(numberCell(QString::number(p.y(), 'f', 4)));
+            } else {
+                row.append(stringCell(""));
+                row.append(stringCell(""));
+            }
+        }
+    };
+
     {
         for (auto it = tracks.begin(); it != tracks.end(); ++it) {
             const int sourceItemId = it->first;
@@ -761,12 +820,26 @@ bool TrackingExportWorker::outputTracksToWorkbook(const Tracking::AllWormTracks&
             const Tracking::Track& sortedTrackPoints = it->second;
 
             for (const Tracking::TrackPoint& point : sortedTrackPoints) {
-                QList<QPointF> centerlinePoints;
+                QList<QPointF> singleOnlyPoints;
+                QList<QPointF> allPoints;
+                QString sourceLabel;
+
                 if (point.quality != Tracking::TrackPointQuality::Lost) {
                     if (const auto* blob = m_snapshot.findBlob(point.frameNumber, sourceItemId)) {
-                        centerlinePoints = Centerline::resampleCenterlinePoints(blob->centerline.points, 10);
+                        if (!blob->centerline.points.empty()) {
+                            const bool isMergedEstimate =
+                                (point.quality == Tracking::TrackPointQuality::Merged) ||
+                                (blob->centerline.topology == Tracking::TopologyState::Merged);
+                            allPoints = Centerline::resampleCenterlinePoints(blob->centerline.points, 10);
+                            if (isMergedEstimate) {
+                                hasMergedCenterlines = true;
+                                sourceLabel = QStringLiteral("MergedEstimate");
+                            } else {
+                                singleOnlyPoints = allPoints;
+                                sourceLabel = QStringLiteral("Single");
+                            }
+                        }
                     }
-
                 }
 
                 WorkbookRow centerlineRow{
@@ -774,38 +847,35 @@ bool TrackingExportWorker::outputTracksToWorkbook(const Tracking::AllWormTracks&
                     numberCell(QString::number(sourceItemId)),
                     numberCell(QString::number(point.frameNumber))
                 };
-                const double distance = tipToTipDistance(centerlinePoints);
-                if (distance >= 0.0) {
-                    centerlineRow.append(numberCell(QString::number(distance, 'f', 4)));
-                } else {
-                    centerlineRow.append(stringCell(""));
-                }
-                for (int pointIndex = 0; pointIndex < 10; ++pointIndex) {
-                    if (pointIndex < centerlinePoints.size()) {
-                        const QPointF& centerlinePoint = centerlinePoints.at(pointIndex);
-                        centerlineRow.append(numberCell(QString::number(centerlinePoint.x(), 'f', 4)));
-                        centerlineRow.append(numberCell(QString::number(centerlinePoint.y(), 'f', 4)));
-                    } else {
-                        centerlineRow.append(stringCell(""));
-                        centerlineRow.append(stringCell(""));
-                    }
-                }
+                appendPointColumns(centerlineRow, singleOnlyPoints);
                 centerlineRows.append(centerlineRow);
+
+                WorkbookRow mergedRow{
+                    numberCell(QString::number(exportWormId)),
+                    numberCell(QString::number(sourceItemId)),
+                    numberCell(QString::number(point.frameNumber)),
+                    stringCell(sourceLabel)
+                };
+                appendPointColumns(mergedRow, allPoints);
+                centerlineWithMergesRows.append(mergedRow);
             }
         }
     }
 
     QList<ZipEntry> workbookEntries{
-        ZipEntry{"[Content_Types].xml", buildContentTypesXml()},
+        ZipEntry{"[Content_Types].xml", buildContentTypesXml(hasMergedCenterlines)},
         ZipEntry{"_rels/.rels", buildRootRelsXml()},
-        ZipEntry{"xl/workbook.xml", buildWorkbookXml()},
-        ZipEntry{"xl/_rels/workbook.xml.rels", buildWorkbookRelsXml()},
+        ZipEntry{"xl/workbook.xml", buildWorkbookXml(hasMergedCenterlines)},
+        ZipEntry{"xl/_rels/workbook.xml.rels", buildWorkbookRelsXml(hasMergedCenterlines)},
         ZipEntry{"xl/styles.xml", buildStylesXml()},
         ZipEntry{"xl/worksheets/sheet1.xml", buildWorksheetXml(trackRows)},
         ZipEntry{"xl/worksheets/sheet2.xml", buildWorksheetXml(startEndRows)},
         ZipEntry{"xl/worksheets/sheet3.xml", buildWorksheetXml(parameterRows)},
         ZipEntry{"xl/worksheets/sheet4.xml", buildWorksheetXml(centerlineRows)}
     };
+    if (hasMergedCenterlines) {
+        workbookEntries.append(ZipEntry{"xl/worksheets/sheet5.xml", buildWorksheetXml(centerlineWithMergesRows)});
+    }
 
     return writeStoredZip(outputFilePath, workbookEntries);
 }
@@ -1005,6 +1075,8 @@ bool TrackingExportWorker::exportProcessingSummary(const QString& outputPath) co
                .arg(m_snapshot.centerlineEnabled ? "enabled" : "disabled");
     out << QString("  Skip merged frames:      %1\n")
                .arg(m_snapshot.skipMergedFrames ? "yes" : "no");
+    out << QString("  Estimate merged poses:   %1\n")
+               .arg(m_snapshot.estimateMergedCenterlines ? "yes" : "no");
     out << QString("  Max reversal fraction:   %1\n")
                .arg(m_snapshot.maxReversalFraction, 0, 'f', 2);
     out << "\n";

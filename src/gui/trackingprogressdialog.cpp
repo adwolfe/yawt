@@ -88,7 +88,7 @@ TrackingProgressDialog::TrackingProgressDialog(QWidget *parent) :
     // Enable/disable centerline sub-options based on computeCenterlineCheckBox state.
     auto updateCenterlineSubOptions = [this]() {
         const bool on = ui->computeCenterlineCheckBox->isChecked();
-        ui->skipMergedFramesCheckBox->setEnabled(on);
+        ui->estimateMergedCenterlinesCheckBox->setEnabled(on);
         ui->smoothCenterlineCheckBox->setEnabled(on);
     };
     updateCenterlineSubOptions();
@@ -113,8 +113,12 @@ bool TrackingProgressDialog::computeCenterlineChecked() const {
 }
 
 bool TrackingProgressDialog::skipMergedFramesChecked() const {
-    if (!ui) return true;
-    return ui->skipMergedFramesCheckBox->isChecked();
+    return true;
+}
+
+bool TrackingProgressDialog::estimateMergedCenterlinesChecked() const {
+    if (!ui) return false;
+    return ui->estimateMergedCenterlinesCheckBox->isChecked();
 }
 
 bool TrackingProgressDialog::smoothCenterlineChecked() const {

@@ -41,6 +41,7 @@ public:
     bool onlyTrackMissingChecked() const;
     bool computeCenterlineChecked() const;
     bool skipMergedFramesChecked() const;
+    bool estimateMergedCenterlinesChecked() const;
     bool smoothCenterlineChecked() const;
 
 public slots:

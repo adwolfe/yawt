@@ -551,6 +551,11 @@ bool CenterlineWorker::estimateMergedCenterlines() const
     return m_estimateMergedCenterlines;
 }
 
+void CenterlineWorker::setMergePassOnly(bool mergeOnly)
+{
+    m_mergePassOnly = mergeOnly;
+}
+
 void CenterlineWorker::setFps(double fps)
 {
     m_fps = fps > 0.0 ? fps : 25.0;
@@ -793,7 +798,7 @@ void CenterlineWorker::doWork()
 
     // A rerun reads the same clean frames, so re-accumulating into existing
     // baseline counts would inflate the sample count without new info.
-    if (m_clearBaselinesAtStart) {
+    if (m_clearBaselinesAtStart && !m_mergePassOnly) {
         QMutexLocker locker(m_sharedStorageMutex.data());
         m_storage->clearAllTipBaselines();
     }
@@ -838,6 +843,76 @@ void CenterlineWorker::doWork()
     std::vector<Centerline::MergeWormInfo> mergeWormInfos;
     mergeWormInfos.reserve(assignedTracks.size());
     std::map<int, QSet<int>> pendingReviewByWorm;
+
+    if (m_mergePassOnly) {
+        auto medianVec = [](std::vector<float>& v) -> float {
+            if (v.empty()) return 0.f;
+            std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+            return v[v.size() / 2];
+        };
+        for (const auto& trackEntry : assignedTracks) {
+            const int wormId = trackEntry.first;
+            sortedTracksByIdx.push_back(trackEntry.second);
+            Tracking::Track& sortedPoints = sortedTracksByIdx.back();
+            std::sort(sortedPoints.begin(), sortedPoints.end(),
+                      [](const Tracking::TrackPoint& a, const Tracking::TrackPoint& b) {
+                          return a.frameNumber < b.frameNumber;
+                      });
+            std::vector<float> validLengths;
+            std::vector<float> validAreas;
+            std::vector<float> validHalfWidths;
+            for (const Tracking::TrackPoint& tp : sortedPoints) {
+                if (tp.quality == Tracking::TrackPointQuality::Merged ||
+                    tp.quality == Tracking::TrackPointQuality::Lost) continue;
+                const QMap<int, Tracking::DetectedBlob> fb = getDetectedBlobsForFrame(tp.frameNumber);
+                const auto bIt = fb.constFind(wormId);
+                if (bIt == fb.constEnd() || !bIt->isValid) continue;
+                if (bIt->area > 0.0) {
+                    validAreas.push_back(static_cast<float>(bIt->area));
+                }
+                if (bIt->centerline.topology == Tracking::TopologyState::Clean &&
+                    bIt->centerline.points.size() >= 4) {
+                    const float len = Centerline::arcLength(bIt->centerline.points);
+                    if (len > 5.f) {
+                        validLengths.push_back(len);
+                        if (bIt->area > 0.0) {
+                            validHalfWidths.push_back(static_cast<float>(bIt->area) / (2.f * len));
+                        }
+                    }
+                }
+            }
+            Centerline::MergeWormInfo mwi;
+            mwi.wormId = wormId;
+            mwi.sortedPoints = &sortedPoints;
+            mwi.refLength = medianVec(validLengths);
+            mwi.refArea = medianVec(validAreas);
+            mwi.halfWidth = validHalfWidths.empty()
+                                ? 2.2f
+                                : std::clamp(medianVec(validHalfWidths), 1.2f, 8.0f);
+            mergeWormInfos.push_back(mwi);
+        }
+        Centerline::MergePassConfig mergeCfg;
+        mergeCfg.nPts = nPts;
+        mergeCfg.fps = m_fps;
+        const Centerline::MergePassResult mergeResult =
+            Centerline::resolveMergedCenterlines(mergeWormInfos, sharedIo, mergeCfg);
+        for (const QString& line : mergeResult.log) {
+            YAWT_INFO(lcCoreCenterlineWorker) << line;
+        }
+        for (const auto& [wid, entries] : mergeResult.reviewByWorm) {
+            QSet<int> frames;
+            for (const auto& [frame, reason] : entries) {
+                (void)reason;
+                frames.insert(frame);
+            }
+            QList<int> sortedFrames(frames.begin(), frames.end());
+            std::sort(sortedFrames.begin(), sortedFrames.end());
+            emit centerlineReviewEvent(wid, sortedFrames);
+        }
+        emit progress(100);
+        emit finished();
+        return;
+    }
 
     for (const auto& trackEntry : assignedTracks) {
         const int wormId = trackEntry.first;

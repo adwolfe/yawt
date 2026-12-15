@@ -1387,10 +1387,75 @@ MergePassResult resolveMergedCenterlines(
     for (const MergeSpan& span : spans) {
         ++result.spansProcessed;
 
+        if (span.wormIds.size() > 2) {
+            // Phase M3: 3+ worm pileup fallback. Estimate each worm that has
+            // both settled entry and exit anchors via mask-clamped bidirectional
+            // interpolation and mark every frame for review.
+            std::vector<int> anchoredWorms;
+            std::map<int, SingleState> inAnchors;
+            std::map<int, SingleState> outAnchors;
+            float anchoredAreaSum = 0.f;
+            for (int wid : span.wormIds) {
+                SingleState inS, outS;
+                if (loadAnchor(io, qualityByWF[wid], wid, span.fStart() - 1, nPts, inS) &&
+                    loadAnchor(io, qualityByWF[wid], wid, span.fEnd() + 1, nPts, outS)) {
+                    anchoredWorms.push_back(wid);
+                    inAnchors[wid] = std::move(inS);
+                    outAnchors[wid] = std::move(outS);
+                    anchoredAreaSum += infoById[wid].refArea;
+                }
+            }
+            if (anchoredWorms.empty()) {
+                ++result.spansSkippedUnsupported;
+                result.log << QStringLiteral("Pass 4: skipped %1-worm merge f=%2-%3 (no two-sided worm anchors)")
+                                  .arg(span.wormIds.size()).arg(span.fStart()).arg(span.fEnd());
+                continue;
+            }
+            std::vector<float> pileupAreaRatios;
+            std::vector<Tracking::DetectedBlob> pileupBlobs;
+            pileupBlobs.reserve(span.frames.size());
+            for (int f : span.frames) {
+                const QMap<int, Tracking::DetectedBlob> fb = io.getDetectedBlobsForFrame(f);
+                const Tracking::DetectedBlob b = fb.value(span.wormIds[0]);
+                pileupBlobs.push_back(b);
+                if (anchoredAreaSum > 1.f && b.isValid) {
+                    pileupAreaRatios.push_back(static_cast<float>(b.area) / anchoredAreaSum);
+                }
+            }
+            const float medPileupAreaRatio = medianOf(pileupAreaRatios);
+            if (anchoredAreaSum > 1.f && medPileupAreaRatio < config.minAreaRatio) {
+                ++result.spansSkippedDegenerate;
+                continue;
+            }
+            const int T3 = static_cast<int>(span.frames.size());
+            const QString pileupReason = QStringLiteral("merge estimate interpolated (%1-worm pileup)")
+                                             .arg(span.wormIds.size());
+            for (int t = 0; t < T3; ++t) {
+                const int f = span.frames[static_cast<size_t>(t)];
+                cv::Mat mask;
+                const cv::Rect bounds = buildCenterlineMask(pileupBlobs[static_cast<size_t>(t)], mask);
+                if (mask.empty()) {
+                    continue;
+                }
+                const float alpha = static_cast<float>(t + 1) / static_cast<float>(T3 + 1);
+                for (int wid : anchoredWorms) {
+                    const auto est = polishMergedCurve(
+                        interpolateAndClamp(inAnchors[wid].pts, outAnchors[wid].pts, alpha, mask, bounds, nPts),
+                        nPts);
+                    writeMergedCenterline(io, f, wid, est, /*needsReview=*/true, pileupReason);
+                    result.reviewByWorm[wid].emplace_back(f, pileupReason);
+                }
+                ++result.framesResolved;
+            }
+            ++result.spansResolvedMultiWorm;
+            result.log << QStringLiteral("Pass 4: interpolated %1/%2 anchored worms in %3-worm pileup f=%4-%5 (%6 frames)")
+                              .arg(anchoredWorms.size()).arg(span.wormIds.size())
+                              .arg(span.wormIds.size()).arg(span.fStart()).arg(span.fEnd()).arg(T3);
+            continue;
+        }
+
         if (span.wormIds.size() != 2) {
             ++result.spansSkippedUnsupported;
-            result.log << QStringLiteral("Pass 4: skipped %1-worm merge f=%2-%3 (deferred to 3+ worm handler)")
-                              .arg(span.wormIds.size()).arg(span.fStart()).arg(span.fEnd());
             continue;
         }
 
@@ -1581,6 +1646,58 @@ MergePassResult resolveMergedCenterlines(
             continue;
         }
 
+        // Phase M3: Non-destructive tracker ID-swap check when both anchors exist.
+        // Reuses the already-computed DP terminal states against the swapped exit
+        // pairing (A_in -> B_out, B_in -> A_out) without mutating worm identities.
+        bool suspectedSwap = false;
+        QString swapReviewReason;
+        if (hasIn && hasOut) {
+            float bestSwappedTotal = kInf;
+            float bestSwappedExit = kInf;
+            float chosenNormalExit = kInf;
+            {
+                const int tailSkips = (T - 1) - endT;
+                const auto& fc = frames[static_cast<size_t>(endT)];
+                const JointPair& jp = fc.pairs[static_cast<size_t>(endP)];
+                const SingleState& sA = fc.statesA[static_cast<size_t>(jp.idxA)];
+                const SingleState& sB = fc.statesB[static_cast<size_t>(jp.idxB)];
+                chosenNormalExit = jointTrans(sA, sB, anchorOutA, anchorOutB, tailSkips + 1);
+            }
+            for (int t = minEndT; t < T; ++t) {
+                const int tailSkips = (T - 1) - t;
+                const float skipPen = kSkipFrameCost * static_cast<float>(tailSkips);
+                const auto& fc = frames[static_cast<size_t>(t)];
+                for (size_t p = 0; p < fc.pairs.size(); ++p) {
+                    if (!std::isfinite(dp[static_cast<size_t>(t)][p])) {
+                        continue;
+                    }
+                    const JointPair& jp = fc.pairs[p];
+                    const SingleState& sA = fc.statesA[static_cast<size_t>(jp.idxA)];
+                    const SingleState& sB = fc.statesB[static_cast<size_t>(jp.idxB)];
+                    const float exitSwapped = jointTrans(sA, sB, anchorOutB, anchorOutA, tailSkips + 1);
+                    const float totalSwapped = dp[static_cast<size_t>(t)][p] + skipPen + exitSwapped;
+                    if (totalSwapped < bestSwappedTotal) {
+                        bestSwappedTotal = totalSwapped;
+                        bestSwappedExit = exitSwapped;
+                    }
+                }
+            }
+            constexpr float kMinSwapMargin = 12.0f;
+            if (std::isfinite(bestSwappedTotal) &&
+                bestSwappedTotal + kMinSwapMargin < bestTotal &&
+                (bestTotal - bestSwappedTotal) > 0.20f * bestTotal &&
+                bestSwappedExit < 0.60f * chosenNormalExit) {
+                suspectedSwap = true;
+                result.suspectedIdSwaps.push_back(
+                    {wA, wB, span.fStart(), span.fEnd(), bestTotal, bestSwappedTotal});
+                swapReviewReason = QStringLiteral(
+                    "potential tracker ID swap across merge [%1,%2] f=%3-%4 (swapped cost %5 vs normal %6)")
+                    .arg(wA).arg(wB).arg(span.fStart()).arg(span.fEnd())
+                    .arg(bestSwappedTotal, 0, 'f', 1).arg(bestTotal, 0, 'f', 1);
+                result.log << QStringLiteral("Pass 4: ") + swapReviewReason;
+            }
+        }
+
         // Backtrack chosen pair index per frame (-1 for skipped frames).
         std::vector<int> chosenPair(static_cast<size_t>(T), -1);
         int curT = endT;
@@ -1655,20 +1772,29 @@ MergePassResult resolveMergedCenterlines(
 
         // Write resolved centerlines back to storage, preserving TopologyState::Merged.
         int resolvedInSpan = 0;
+        const int deepInteriorFrames = std::max(8, static_cast<int>(std::lround(config.fps * 3.0)));
         for (int t = 0; t < T; ++t) {
             if (outA[static_cast<size_t>(t)].size() < 2 || outB[static_cast<size_t>(t)].size() < 2) {
                 continue;
             }
             const int f = span.frames[static_cast<size_t>(t)];
+            const int distFromAnchor = std::min(hasIn ? (t + 1) : T, hasOut ? (T - t) : T);
             bool flagReview = false;
             QString reason;
-            if (wasSkipped[static_cast<size_t>(t)]) {
+            if (suspectedSwap && t == T - 1) {
+                flagReview = true;
+                reason = swapReviewReason;
+            } else if (wasSkipped[static_cast<size_t>(t)]) {
                 flagReview = true;
                 reason = QStringLiteral("merge estimate interpolated across skipped frame");
             } else if (stepCosts[static_cast<size_t>(t)] > kHighFrameCostThreshold) {
                 flagReview = true;
                 reason = QStringLiteral("merge estimate high joint cost (%1)")
                              .arg(stepCosts[static_cast<size_t>(t)], 0, 'f', 1);
+            } else if (distFromAnchor > deepInteriorFrames &&
+                       stepCosts[static_cast<size_t>(t)] > 0.70f * kHighFrameCostThreshold) {
+                flagReview = true;
+                reason = QStringLiteral("merge estimate low confidence (deep interior of long merge)");
             }
 
             writeMergedCenterline(io, f, wA, polishMergedCurve(outA[static_cast<size_t>(t)], nPts), flagReview, reason);

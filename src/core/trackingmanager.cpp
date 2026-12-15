@@ -1721,6 +1721,11 @@ void TrackingManager::setSkipMergedFrames(bool skip)
     m_skipMergedFrames = skip;
 }
 
+void TrackingManager::setEstimateMergedCenterlines(bool enable)
+{
+    m_estimateMergedCenterlines = enable;
+}
+
 void TrackingManager::setSmoothCenterline(bool smooth)
 {
     m_smoothCenterline = smooth;
@@ -1777,6 +1782,7 @@ void TrackingManager::startCenterlineComputation() {
     m_centerlineWorkerProgress.clear();
     m_centerlineWorkersFinishedCount = 0;
     m_totalCenterlineWorkers = numThreads;
+    m_runningMergeCenterlinePass = false;
     m_centerlineStorageMutex = QSharedPointer<QMutex>::create();
     m_headTailSwapData.clear();
     m_centerlineReviewData.clear();
@@ -1804,6 +1810,7 @@ void TrackingManager::startCenterlineComputation() {
         worker->setWormIds(wormBuckets.at(workerIndex));
         worker->setClearBaselinesAtStart(false);
         worker->setSkipMergedFrames(m_skipMergedFrames);
+        worker->setEstimateMergedCenterlines(false);
         worker->setSmoothCenterline(m_smoothCenterline);
         worker->setFps(m_videoFps);
         worker->setMaxReversalFraction(m_maxReversalFraction);
@@ -1838,7 +1845,9 @@ void TrackingManager::startCenterlineComputation() {
                     for (int progress : m_centerlineWorkerProgress) {
                         total += progress;
                     }
-                    emit centerlineProgress(total / qMax(1, m_totalCenterlineWorkers));
+                    const int avg = total / qMax(1, m_totalCenterlineWorkers);
+                    const int scaled = m_estimateMergedCenterlines ? (avg * 85 / 100) : avg;
+                    emit centerlineProgress(scaled);
                 });
         connect(worker, &CenterlineWorker::finished, this,
                 [this, workerIndex]() {
@@ -1863,6 +1872,67 @@ void TrackingManager::startCenterlineComputation() {
 
 void TrackingManager::handleCenterlineFinished() {
     if (m_totalCenterlineWorkers == 0) return;
+
+    // Stage 2: when opt-in Pass 4 is enabled and at least 2 worms were
+    // tracked, run a single cross-worm merge-estimation worker now that all
+    // per-worm Passes 1-3 have settled.
+    if (m_estimateMergedCenterlines && !m_runningMergeCenterlinePass &&
+        m_storage && m_storage->getAllTracks().size() >= 2) {
+        m_runningMergeCenterlinePass = true;
+        m_centerlineWorkerProgress.clear();
+        m_centerlineWorkersFinishedCount = 0;
+        m_totalCenterlineWorkers = 1;
+        emit trackingStatusUpdate("Estimating merged centerlines (Pass 4)...");
+
+        auto* thread = new QThread(this);
+        auto* worker = new CenterlineWorker(m_storage, m_debugStore);
+        worker->setSnakeParams(m_centerlineSnakeParams);
+        worker->setClearBaselinesAtStart(false);
+        worker->setSkipMergedFrames(true);
+        worker->setEstimateMergedCenterlines(true);
+        worker->setMergePassOnly(true);
+        worker->setFps(m_videoFps);
+        worker->setSharedStorageMutex(m_centerlineStorageMutex);
+        worker->moveToThread(thread);
+
+        m_centerlineThreads.append(thread);
+        m_centerlineWorkers.append(worker);
+
+        connect(thread, &QThread::started, worker, &CenterlineWorker::doWork);
+        connect(worker, &CenterlineWorker::centerlineReviewEvent, this,
+                [this](int wormId, QList<int> mergeReviewFrames) {
+                    QSet<int> combined(m_centerlineReviewData[wormId].begin(),
+                                       m_centerlineReviewData[wormId].end());
+                    for (int f : mergeReviewFrames) combined.insert(f);
+                    QList<int> sorted(combined.begin(), combined.end());
+                    std::sort(sorted.begin(), sorted.end());
+                    m_centerlineReviewData[wormId] = sorted;
+                });
+        connect(worker, &CenterlineWorker::progress, this,
+                [this](int percentage) {
+                    emit centerlineProgress(85 + percentage * 15 / 100);
+                });
+        connect(worker, &CenterlineWorker::finished, this,
+                [this]() {
+                    ++m_centerlineWorkersFinishedCount;
+                    if (m_centerlineWorkersFinishedCount >= m_totalCenterlineWorkers) {
+                        handleCenterlineFinished();
+                    }
+                });
+        connect(worker, &CenterlineWorker::failed, this,
+                [this](const QString& reason) {
+                    handleCenterlineFailed(reason);
+                });
+        connect(worker, &CenterlineWorker::finished, thread, &QThread::quit, Qt::DirectConnection);
+        connect(worker, &CenterlineWorker::failed, thread, &QThread::quit, Qt::DirectConnection);
+        connect(thread, &QThread::finished, worker, &QObject::deleteLater);
+        connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+
+        thread->start();
+        return;
+    }
+
+    m_runningMergeCenterlinePass = false;
     m_totalCenterlineWorkers = 0;
     m_lastCenterlinePassRan = true;
     emit trackingStatusUpdate("Centerline computation complete. Preparing results...");
@@ -1923,6 +1993,7 @@ void TrackingManager::launchExportWhenWorkersStopped()
     snapshot.frameSize = m_videoFrameSize;
     snapshot.centerlineEnabled = m_centerlineEnabled;
     snapshot.skipMergedFrames = m_skipMergedFrames;
+    snapshot.estimateMergedCenterlines = m_estimateMergedCenterlines;
     snapshot.maxReversalFraction = m_maxReversalFraction;
     if (m_storage) {
         m_storage->refreshDerivedTrackData();

@@ -79,12 +79,15 @@
        </widget>
       </item>
       <item>
-       <widget class="QCheckBox" name="skipMergedFramesCheckBox">
+       <widget class="QCheckBox" name="estimateMergedCenterlinesCheckBox">
         <property name="text">
-         <string>Skip merged frames (no pose for merged frames)</string>
+         <string>Estimate centerlines during merges (Pass 4)</string>
+        </property>
+        <property name="toolTip">
+         <string>Uses settled head/tail centerlines before and after each merge to estimate poses during multi-worm merges. Estimates are exported on a separate workbook sheet so single-worm data stays untouched.</string>
         </property>
         <property name="checked">
-         <bool>true</bool>
+         <bool>false</bool>
         </property>
        </widget>
       </item>

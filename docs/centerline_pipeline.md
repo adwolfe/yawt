@@ -200,6 +200,41 @@ check on the two tips.
    guides a second snake relaxation while the detected head and tail remain pinned.
    Frames with a filtered midpoint outside the blob mask keep their original centerline.
 
+## Pass 4: Multi-worm merge centerline estimation (opt-in)
+
+When enabled via the **Estimate centerlines during merges (Pass 4)** checkbox in
+`TrackingProgressDialog` (or `CenterlineWorker::setEstimateMergedCenterlines(true)` /
+`TrackingManager::setEstimateMergedCenterlines(true)`), a cross-worm pass runs in
+`src/core/centerlinemerge.cpp` after all per-worm Passes 1–3 and clean midpoint smoothing
+have settled:
+
+1. **True shared-blob span discovery**: groups worms strictly by
+   `TrackPointQuality::Merged` plus identical shared contour (so already-split boundary
+   frames are never treated as merged). Spans whose median blob area is below `0.65×` the
+   sum of participating worms' clean median areas (e.g., ROI-clipped single-worm false
+   merges) are skipped automatically.
+2. **Joint 2-worm route-pair Viterbi DP**: projects every degree-1 skeleton tip outward onto
+   the merged contour, enumerates per-worm length-fitting skeleton routes (omitting 180°
+   retraces), scores `(A, B)` pairs jointly using tip exclusivity, joint unexplained real
+   tips, 128-point bitmask union mask coverage, and DT-aware overlap (penalizing sharing
+   thin single-worm arms while allowing overlap in thick crossing cores/ribbons), and
+   solves the span via Viterbi DP anchored to settled entry and/or exit centerlines using
+   per-worm motion scales and 3D right-hand chirality.
+3. **Dual-ridge parallel separation**: detects locally parallel overlapping segments inside
+   thick merged regions (`DT > 1.15 × halfWidth`) and offsets the two curves laterally along
+   the local normal using temporally diffused left-vs-right side voting from non-overlapping
+   flanks and boundary anchors, clamped strictly inside the blob mask before Taubin polish.
+4. **Non-destructive ID-swap detection & 3+ worm fallback**: evaluates the swapped exit
+   pairing `(A_in→B_out, B_in→A_out)` against the DP terminal states to flag suspected
+   tracker ID swaps for review without mutating worm identities. For 3+ worm pileups,
+   worms with both entry and exit anchors receive mask-clamped bidirectional interpolation
+   flagged for review.
+5. **Clean separability**: every merge-estimated frame preserves `TrackPointQuality::Merged`
+   and `TopologyState::Merged`. In `<basename>_tracks.xlsx`, the primary `Centerlines`
+   sheet stays strictly single-worm only, and a fifth sheet `Centerlines (with Merges)`
+   (with an explicit `Source` column: `Single` vs `MergedEstimate`) is added automatically
+   whenever merge estimates are present.
+
 ## Coordinate frames
 
 "Video" coordinates are pixels in the source frame; every point

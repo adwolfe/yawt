@@ -31,12 +31,23 @@ struct MergeWormInfo {
     float halfWidth = 2.2f;  // self-calibrated body half-width r (px)
 };
 
+struct SuspectedIdSwap {
+    int wormA = -1;
+    int wormB = -1;
+    int fStart = -1;
+    int fEnd = -1;
+    float normalCost = 0.f;
+    float swappedCost = 0.f;
+};
+
 struct MergePassResult {
     int spansProcessed = 0;
     int spansResolved = 0;
+    int spansResolvedMultiWorm = 0;
     int spansSkippedDegenerate = 0;
     int spansSkippedUnsupported = 0;
     int framesResolved = 0;
+    std::vector<SuspectedIdSwap> suspectedIdSwaps;
     std::map<int, std::vector<std::pair<int, QString>>> reviewByWorm;
     QStringList log;
 };

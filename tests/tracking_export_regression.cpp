@@ -3,6 +3,7 @@
 #include "src/gui/trackingprogressdialog.h"
 #include "src/utils/yawtjsonio.h"
 #include <QApplication>
+#include <QCheckBox>
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QElapsedTimer>
@@ -124,10 +125,31 @@ static void testWorkerOutputs(const QString& directory) {
     const auto references = WormsJson::readRoiPoints(QDir(directory).filePath("roi_points.json"));
     check(references.size() == 1 && references.front().type == TableItems::ItemType::StartPoint, "reference annotations saved");
     const auto workbook = QDir(directory).filePath("fixture_tracks.xlsx");
-    check(zipEntry(workbook,"xl/workbook.xml").contains("Centerlines"), "workbook retains four sheets");
-    check(zipEntry(workbook,"xl/worksheets/sheet4.xml").contains("Point10Y"), "resampled centerline columns");
+    const auto wbXml = zipEntry(workbook,"xl/workbook.xml");
+    check(wbXml.contains("Centerlines"), "workbook retains Centerlines sheet");
+    check(wbXml.contains("Centerlines (with Merges)"), "workbook adds separable merged centerlines sheet when merged estimates exist");
+    const auto sheet4 = zipEntry(workbook,"xl/worksheets/sheet4.xml");
+    const auto sheet5 = zipEntry(workbook,"xl/worksheets/sheet5.xml");
+    check(sheet4.contains("Point10Y"), "resampled centerline columns");
+    check(!sheet4.contains("MergedEstimate"), "primary Centerlines sheet excludes merged estimates");
+    check(sheet5.contains("MergedEstimate") && sheet5.contains("Single"), "separable sheet tags single vs merged estimates");
     check(zipEntry(workbook,"xl/worksheets/sheet2.xml").contains("Start Point"), "workbook reference coordinates");
     check(zipEntry(QDir(directory).filePath("fixture_headtail_swaps.xlsx"),"xl/worksheets/sheet1.xml").contains("REVIEW"), "review report saved");
+
+    // When merged frames have no centerline estimates, workbook stays at exact 4 sheets.
+    const QString cleanDir = QDir(directory).filePath("clean_only");
+    check(QDir().mkpath(cleanDir), "create clean-only export dir");
+    auto cleanSnap = fixture(cleanDir);
+    cleanSnap.worms.blobsByFrame[1][7].centerline.points.clear();
+    cleanSnap.worms.blobsByFrame[2][7].centerline.points.clear();
+    TrackingExportWorker cleanWorker(std::move(cleanSnap));
+    QString cleanErr; bool cleanDone = false;
+    QObject::connect(&cleanWorker, &TrackingExportWorker::finished, [&](const QString& e) { cleanDone = true; cleanErr = e; });
+    cleanWorker.run();
+    check(cleanDone && cleanErr.isEmpty(), "clean-only export succeeds");
+    const auto cleanWb = zipEntry(QDir(cleanDir).filePath("fixture_tracks.xlsx"), "xl/workbook.xml");
+    check(cleanWb.contains("Centerlines") && !cleanWb.contains("Centerlines (with Merges)"),
+          "clean-only export retains exact 4 sheets without merged sheet");
 }
 static void populate(TrackingDataStorage& storage, int worms, int frames) {
     for (int w = 0; w < worms; ++w) {
@@ -251,6 +273,14 @@ static void testFailureAndDialog(const QString& directory) {
     check(waitFor([&] {return failed;}), "manager reports save failure");
     check(!completed, "save failure never reports successful completion");
     TrackingProgressDialog dialog;
+    check(!dialog.estimateMergedCenterlinesChecked(), "Pass 4 merge estimation is opt-in by default");
+    auto* clCheck = dialog.findChild<QCheckBox*>("computeCenterlineCheckBox");
+    auto* mergeCheck = dialog.findChild<QCheckBox*>("estimateMergedCenterlinesCheckBox");
+    check(clCheck && mergeCheck && mergeCheck->isEnabled(), "merge checkbox enabled when centerlines enabled");
+    clCheck->setChecked(false);
+    check(!mergeCheck->isEnabled(), "merge checkbox disabled when centerlines disabled");
+    clCheck->setChecked(true);
+    check(mergeCheck->isEnabled(), "merge checkbox re-enabled when centerlines re-enabled");
     auto* buttons=dialog.findChild<QDialogButtonBox*>(); auto* progress=dialog.findChild<QProgressBar*>("overallProgressBar");
     dialog.onTrackingSuccessfullyFinished(); dialog.onSavingProgress(45,"Saving results: Excel workbook...");
     dialog.show(); dialog.reject();
