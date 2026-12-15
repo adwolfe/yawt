@@ -94,6 +94,13 @@ struct JointPair {
     float pairUnary = 0.f;
 };
 
+enum class MergeFrameShape {
+    TipToTip,
+    Crossing,
+    Parallel,
+    ComplexKnot
+};
+
 struct FrameCandidates {
     int frame = -1;
     Tracking::DetectedBlob repBlob;
@@ -102,6 +109,8 @@ struct FrameCandidates {
     cv::Mat dt;
     float skelLen = 0.f;
     float medianSkelDt = 0.f;
+    float p85SkelDt = 0.f;
+    MergeFrameShape shape = MergeFrameShape::ComplexKnot;
     std::vector<int> realTipGraphIndices;
     std::vector<SingleState> statesA;
     std::vector<SingleState> statesB;
@@ -649,6 +658,13 @@ FrameCandidates buildFrameCandidates(int frame,
     }
     fc.skelLen = totalSkelLen;
     fc.medianSkelDt = medianOf(skelDts);
+    if (!skelDts.empty()) {
+        std::vector<float> sortedDts = skelDts;
+        std::sort(sortedDts.begin(), sortedDts.end());
+        const size_t idx85 = std::min(sortedDts.size() - 1,
+                                      static_cast<size_t>(std::floor(0.85 * static_cast<double>(sortedDts.size()))));
+        fc.p85SkelDt = sortedDts[idx85];
+    }
 
     // Collect every degree-1 skeleton tip projected onto the outer contour.
     const float realTipMinBranch = std::max(3.5f, meanR + 1.0f);
@@ -663,6 +679,18 @@ FrameCandidates buildFrameCandidates(int frame,
                 fc.realTipGraphIndices.push_back(idx);
             }
         }
+    }
+
+    // Self-calibrated per-frame merge shape classification.
+    const int nRealTips = static_cast<int>(fc.realTipGraphIndices.size());
+    if (nRealTips >= 3) {
+        fc.shape = MergeFrameShape::Crossing;
+    } else if (nRealTips == 2 && fc.skelLen >= 0.78f * sumL && fc.medianSkelDt < 1.25f * meanR) {
+        fc.shape = MergeFrameShape::TipToTip;
+    } else if (fc.medianSkelDt >= 1.25f * meanR || fc.p85SkelDt >= 1.48f * meanR) {
+        fc.shape = MergeFrameShape::Parallel;
+    } else {
+        fc.shape = MergeFrameShape::ComplexKnot;
     }
 
     const std::vector<cv::Point2f> checkpoints = buildCheckpoints(fc.mask, fc.localBounds);
@@ -1034,6 +1062,253 @@ std::vector<cv::Point2f> polishMergedCurve(const std::vector<cv::Point2f>& pts, 
     return cur;
 }
 
+std::vector<cv::Point2f> unitTangents(const std::vector<cv::Point2f>& pts)
+{
+    const size_t n = pts.size();
+    std::vector<cv::Point2f> tang(n, cv::Point2f(1.f, 0.f));
+    if (n < 2) {
+        return tang;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        const cv::Point2f d = (i == 0)
+                                  ? (pts[1] - pts[0])
+                                  : ((i + 1 == n) ? (pts[n - 1] - pts[n - 2]) : (pts[i + 1] - pts[i - 1]));
+        const float len = std::hypot(d.x, d.y);
+        if (len > 1e-5f) {
+            tang[i] = d * (1.f / len);
+        } else if (i > 0) {
+            tang[i] = tang[i - 1];
+        }
+    }
+    return tang;
+}
+
+cv::Point2f curveCentroid(const std::vector<cv::Point2f>& pts)
+{
+    if (pts.empty()) {
+        return cv::Point2f(0.f, 0.f);
+    }
+    cv::Point2f sum(0.f, 0.f);
+    for (const cv::Point2f& p : pts) {
+        sum += p;
+    }
+    return sum * (1.f / static_cast<float>(pts.size()));
+}
+
+// Phase M2: Dual-ridge lateral separation for parallel/side-by-side overlap
+// segments inside thick merged ribbons (DT > 1.15 * meanR). Uses temporally
+// consistent left-vs-right side voting from non-overlapping flanks and
+// entry/exit anchors, then clamps every offset strictly inside the blob mask.
+void separateParallelOverlaps(const std::vector<FrameCandidates>& frames,
+                              std::vector<std::vector<cv::Point2f>>& outA,
+                              std::vector<std::vector<cv::Point2f>>& outB,
+                              bool hasIn,
+                              const std::vector<cv::Point2f>& anchorInA,
+                              const std::vector<cv::Point2f>& anchorInB,
+                              bool hasOut,
+                              const std::vector<cv::Point2f>& anchorOutA,
+                              const std::vector<cv::Point2f>& anchorOutB,
+                              float meanR)
+{
+    const int T = static_cast<int>(frames.size());
+    if (T <= 0 || meanR <= 0.5f) {
+        return;
+    }
+
+    const float overlapDistThresh = 1.45f * meanR;
+    const float minDtForSplit = 1.15f * meanR;
+    const float maxOffset = 0.85f * meanR;
+    constexpr float kMinCosAlign = 0.65f;
+    constexpr int kMinOverlapVerts = 4;
+
+    struct FrameOverlapData {
+        bool active = false;
+        std::vector<cv::Point2f> nA;
+        std::vector<float> magA;
+        std::vector<cv::Point2f> dirB;
+        std::vector<float> magB;
+        float rawSideVote = 0.f;
+    };
+
+    std::vector<FrameOverlapData> perFrame(static_cast<size_t>(T));
+    const cv::Point2f inDiff = hasIn ? (curveCentroid(anchorInA) - curveCentroid(anchorInB)) : cv::Point2f(0.f, 0.f);
+    const cv::Point2f outDiff = hasOut ? (curveCentroid(anchorOutA) - curveCentroid(anchorOutB)) : cv::Point2f(0.f, 0.f);
+
+    for (int t = 0; t < T; ++t) {
+        const auto& ptsA = outA[static_cast<size_t>(t)];
+        const auto& ptsB = outB[static_cast<size_t>(t)];
+        const auto& fc = frames[static_cast<size_t>(t)];
+        if (ptsA.size() < 4 || ptsB.size() < 4 || fc.dt.empty() || fc.mask.empty()) {
+            continue;
+        }
+
+        const size_t nA = ptsA.size();
+        const size_t nB = ptsB.size();
+        const auto tangA = unitTangents(ptsA);
+        const auto tangB = unitTangents(ptsB);
+
+        FrameOverlapData fd;
+        fd.nA.resize(nA);
+        fd.magA.assign(nA, 0.f);
+        fd.dirB.assign(nB, cv::Point2f(0.f, 0.f));
+        fd.magB.assign(nB, 0.f);
+
+        for (size_t i = 0; i < nA; ++i) {
+            fd.nA[i] = cv::Point2f(-tangA[i].y, tangA[i].x);
+        }
+
+        int overlapCount = 0;
+        cv::Point2f sumOverlapNormal(0.f, 0.f);
+        float flankVote = 0.f;
+
+        for (size_t i = 0; i < nA; ++i) {
+            size_t bestJ = 0;
+            float bestDist = std::numeric_limits<float>::max();
+            for (size_t j = 0; j < nB; ++j) {
+                const float d = static_cast<float>(cv::norm(ptsA[i] - ptsB[j]));
+                if (d < bestDist) {
+                    bestDist = d;
+                    bestJ = j;
+                }
+            }
+            const float cosAlign = std::abs(tangA[i].x * tangB[bestJ].x + tangA[i].y * tangB[bestJ].y);
+            const float dtVal = sampleDtAt(fc.dt, fc.localBounds, ptsA[i]);
+            if (bestDist < overlapDistThresh && cosAlign >= kMinCosAlign && dtVal > minDtForSplit) {
+                const float alignW = std::clamp((cosAlign - kMinCosAlign) / (1.f - kMinCosAlign), 0.f, 1.f);
+                const float proxW = std::clamp((overlapDistThresh - bestDist) / (0.65f * meanR), 0.f, 1.f);
+                const float target = std::clamp(0.65f * (dtVal - meanR), 0.f, maxOffset);
+                fd.magA[i] = target * alignW * proxW;
+                if (fd.magA[i] > 0.15f) {
+                    ++overlapCount;
+                    sumOverlapNormal += fd.nA[i];
+                }
+            }
+            // Vertices where A and B already have lateral separation vote for
+            // which side (+nA vs -nA) Worm A naturally occupies.
+            if (bestDist > 0.75f * meanR) {
+                const cv::Point2f rel = ptsA[i] - ptsB[bestJ];
+                const float signedSide = (rel.x * fd.nA[i].x + rel.y * fd.nA[i].y) / std::max(1.f, bestDist);
+                flankVote += signedSide;
+            }
+        }
+
+        if (overlapCount < kMinOverlapVerts) {
+            continue;
+        }
+
+        // Compute symmetric push directions on B pointing opposite to A's normal.
+        for (size_t j = 0; j < nB; ++j) {
+            size_t bestI = 0;
+            float bestDist = std::numeric_limits<float>::max();
+            for (size_t i = 0; i < nA; ++i) {
+                const float d = static_cast<float>(cv::norm(ptsB[j] - ptsA[i]));
+                if (d < bestDist) {
+                    bestDist = d;
+                    bestI = i;
+                }
+            }
+            const float cosAlign = std::abs(tangB[j].x * tangA[bestI].x + tangB[j].y * tangA[bestI].y);
+            const float dtVal = sampleDtAt(fc.dt, fc.localBounds, ptsB[j]);
+            if (bestDist < overlapDistThresh && cosAlign >= kMinCosAlign && dtVal > minDtForSplit) {
+                const float alignW = std::clamp((cosAlign - kMinCosAlign) / (1.f - kMinCosAlign), 0.f, 1.f);
+                const float proxW = std::clamp((overlapDistThresh - bestDist) / (0.65f * meanR), 0.f, 1.f);
+                const float target = std::clamp(0.65f * (dtVal - meanR), 0.f, maxOffset);
+                fd.dirB[j] = -fd.nA[bestI];
+                fd.magB[j] = target * alignW * proxW;
+            }
+        }
+
+        // Combine flank vote with boundary anchor side votes projected onto the
+        // overlap zone's mean normal so fully collinear frames inherit consistent sides.
+        float totalVote = flankVote;
+        const float nNorm = std::hypot(sumOverlapNormal.x, sumOverlapNormal.y);
+        if (nNorm > 1e-3f) {
+            const cv::Point2f meanN = sumOverlapNormal * (1.f / nNorm);
+            if (hasIn) {
+                const float wIn = 6.0f / static_cast<float>(1 + t);
+                const float dIn = std::max(1.f, static_cast<float>(cv::norm(inDiff)));
+                totalVote += wIn * (inDiff.x * meanN.x + inDiff.y * meanN.y) / dIn;
+            }
+            if (hasOut) {
+                const float wOut = 6.0f / static_cast<float>(1 + (T - 1 - t));
+                const float dOut = std::max(1.f, static_cast<float>(cv::norm(outDiff)));
+                totalVote += wOut * (outDiff.x * meanN.x + outDiff.y * meanN.y) / dOut;
+            }
+        }
+
+        fd.active = true;
+        fd.rawSideVote = totalVote;
+        perFrame[static_cast<size_t>(t)] = std::move(fd);
+    }
+
+    // Temporally diffuse side votes across neighboring frames so side assignment
+    // never chatters mid-slide.
+    std::vector<float> smoothVote(static_cast<size_t>(T), 0.f);
+    for (int t = 0; t < T; ++t) {
+        smoothVote[static_cast<size_t>(t)] = perFrame[static_cast<size_t>(t)].rawSideVote;
+    }
+    for (int pass = 0; pass < 4; ++pass) {
+        std::vector<float> next = smoothVote;
+        for (int t = 0; t < T; ++t) {
+            float acc = 0.5f * smoothVote[static_cast<size_t>(t)];
+            float w = 0.5f;
+            if (t > 0) {
+                acc += 0.25f * smoothVote[static_cast<size_t>(t - 1)];
+                w += 0.25f;
+            }
+            if (t + 1 < T) {
+                acc += 0.25f * smoothVote[static_cast<size_t>(t + 1)];
+                w += 0.25f;
+            }
+            next[static_cast<size_t>(t)] = acc / w;
+        }
+        smoothVote.swap(next);
+    }
+
+    auto applyClampedShift = [](std::vector<cv::Point2f>& pts,
+                                const std::vector<cv::Point2f>& dirs,
+                                const std::vector<float>& mags,
+                                float sideSign,
+                                const cv::Mat& dt,
+                                const cv::Rect& bounds) {
+        const size_t n = pts.size();
+        // Smooth magnitudes along the curve for silky entry/exit taper.
+        std::vector<float> sm = mags;
+        for (int s = 0; s < 2; ++s) {
+            std::vector<float> nxt = sm;
+            for (size_t i = 1; i + 1 < n; ++i) {
+                nxt[i] = 0.25f * sm[i - 1] + 0.5f * sm[i] + 0.25f * sm[i + 1];
+            }
+            sm.swap(nxt);
+        }
+        for (size_t i = 0; i < n; ++i) {
+            if (sm[i] <= 0.1f) {
+                continue;
+            }
+            const cv::Point2f delta = dirs[i] * (sideSign * sm[i]);
+            // Binary-scale shift down until strictly inside the mask boundary.
+            for (float scale : {1.0f, 0.75f, 0.5f, 0.25f}) {
+                const cv::Point2f cand = pts[i] + delta * scale;
+                if (sampleDtAt(dt, bounds, cand) >= 0.65f) {
+                    pts[i] = cand;
+                    break;
+                }
+            }
+        }
+    };
+
+    for (int t = 0; t < T; ++t) {
+        const auto& fd = perFrame[static_cast<size_t>(t)];
+        if (!fd.active) {
+            continue;
+        }
+        const float sideSign = (smoothVote[static_cast<size_t>(t)] >= 0.f) ? 1.f : -1.f;
+        const auto& fc = frames[static_cast<size_t>(t)];
+        applyClampedShift(outA[static_cast<size_t>(t)], fd.nA, fd.magA, sideSign, fc.dt, fc.localBounds);
+        applyClampedShift(outB[static_cast<size_t>(t)], fd.dirB, fd.magB, sideSign, fc.dt, fc.localBounds);
+    }
+}
+
 void writeMergedCenterline(CenterlineFrameIo& io,
                            int frame,
                            int wormId,
@@ -1369,6 +1644,14 @@ MergePassResult resolveMergedCenterlines(
                 outB[static_cast<size_t>(t)] = interpolateAndClamp(*rightB, *rightB, 0.f, fc.mask, fc.localBounds, nPts);
             }
         }
+
+        // Phase M2: separate parallel side-by-side overlapping segments along
+        // local normals inside thick regions of the merged mask.
+        const float spanMeanR = 0.5f * (infoA.halfWidth + infoB.halfWidth);
+        separateParallelOverlaps(frames, outA, outB,
+                                 hasIn, anchorInA.pts, anchorInB.pts,
+                                 hasOut, anchorOutA.pts, anchorOutB.pts,
+                                 spanMeanR);
 
         // Write resolved centerlines back to storage, preserving TopologyState::Merged.
         int resolvedInSpan = 0;
