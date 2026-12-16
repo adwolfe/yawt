@@ -9,6 +9,7 @@
 #include <QSaveFile>
 #include <QMutex>
 #include <QMutexLocker>
+#include <QThread>
 #include <QThreadPool>
 #include <QFuture>
 #include <QtConcurrent>
@@ -51,14 +52,30 @@ void waitForPendingWrites()
 }
 } // namespace
 
-static QJsonObject readRoot(const QString& path)
+// Reads the metadata root. A missing file is a normal empty result (ok = true).
+// An existing file that cannot be opened/parsed (e.g. a transient Windows sharing
+// violation right after an atomic rename) is retried before reporting failure.
+static QJsonObject readRoot(const QString& path, bool* ok = nullptr)
 {
-    QFile f(path);
-    if (!f.open(QIODevice::ReadOnly)) return {};
-    QJsonParseError err;
-    QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &err);
-    if (err.error != QJsonParseError::NoError || !doc.isObject()) return {};
-    return doc.object();
+    constexpr int attempts = 20;
+    for (int i = 0; i < attempts; ++i) {
+        if (!QFileInfo::exists(path)) {
+            if (ok) *ok = true;
+            return {};
+        }
+        QFile f(path);
+        if (f.open(QIODevice::ReadOnly)) {
+            QJsonParseError err;
+            QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &err);
+            if (err.error == QJsonParseError::NoError && doc.isObject()) {
+                if (ok) *ok = true;
+                return doc.object();
+            }
+        }
+        QThread::msleep(25);
+    }
+    if (ok) *ok = false;
+    return {};
 }
 
 static bool writeRoot(const QString& path, const QJsonObject& root)
@@ -101,7 +118,12 @@ bool VideoMetadataStore::saveScale(const QString& dataDir,
     const QString path = metadataPath(dataDir, videoBaseName);
 
     // Read existing root so we don't clobber other sections.
-    QJsonObject root = readRoot(path);
+    bool readOk = false;
+    QJsonObject root = readRoot(path, &readOk);
+    if (!readOk) {
+        qWarning() << "[VideoMetadataStore] Refusing to overwrite unreadable" << path;
+        return false;
+    }
     root["version"] = 1;
 
     QJsonObject scale;
@@ -139,7 +161,12 @@ bool VideoMetadataStore::saveUmPerPixel(const QString& dataDir,
 {
     QMutexLocker locker(&writeMutex);
     const QString path = metadataPath(dataDir, videoBaseName);
-    QJsonObject root = readRoot(path);
+    bool readOk = false;
+    QJsonObject root = readRoot(path, &readOk);
+    if (!readOk) {
+        qWarning() << "[VideoMetadataStore] Refusing to overwrite unreadable" << path;
+        return false;
+    }
     root["version"]    = 1;
     root["umPerPixel"] = umPerPixel;
     if (!writeRoot(path, root)) {
@@ -177,7 +204,12 @@ bool VideoMetadataStore::saveFps(const QString& dataDir,
     QMutexLocker locker(&writeMutex);
     if (fps <= 0) return false;
     const QString path = metadataPath(dataDir, videoBaseName);
-    QJsonObject root = readRoot(path);
+    bool readOk = false;
+    QJsonObject root = readRoot(path, &readOk);
+    if (!readOk) {
+        qWarning() << "[VideoMetadataStore] Refusing to overwrite unreadable" << path;
+        return false;
+    }
     root["version"] = 1;
     root["fps"] = fps;
     if (!writeRoot(path, root)) {
@@ -191,6 +223,7 @@ bool VideoMetadataStore::loadFps(const QString& dataDir,
                                   const QString& videoBaseName,
                                   double& fps)
 {
+    waitForPendingWrites();
     const QString path = metadataPath(dataDir, videoBaseName);
     QJsonObject root = readRoot(path);
     if (root.isEmpty()) return false;
@@ -205,6 +238,7 @@ bool VideoMetadataStore::loadScale(const QString& dataDir,
                                     const QString& videoBaseName,
                                     ScaleCalibration& cal)
 {
+    waitForPendingWrites();
     const QString path = metadataPath(dataDir, videoBaseName);
     QJsonObject root = readRoot(path);
     if (root.isEmpty()) return false;
